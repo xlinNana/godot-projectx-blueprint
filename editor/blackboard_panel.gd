@@ -31,42 +31,84 @@ var _lock_icon: Texture2D
 var _unlock_icon: Texture2D
 var _runtime_toggle: Button
 var _instances: OptionButton
+var _selection_card: PanelContainer
+var _selection_name: Label
+var _selection_type_pill: PanelContainer
+var _selection_type_label: Label
+var _selection_perm_pill: PanelContainer
+var _selection_perm_label: Label
+var _delete_button: Button
 var _snapshots: Array = []
 var _candidates: Array = []
 var _selected_instance: String = ""
 var _context: Array = ["", "", ""]
 var _prefab_context: Array = ["", ""]
+var _saved_scroll: Vector2 = Vector2.ZERO
+var _has_saved_scroll: bool = false
 
 func _ready() -> void:
 	custom_minimum_size.x = 280
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
-	add_theme_constant_override("separation", 8)
+	theme = WorkspaceTheme.workspace()
+	add_theme_constant_override("separation", 0)
+
+	# Top ToolbarStrip header
+	var header_strip := PanelContainer.new()
+	header_strip.theme_type_variation = &"ToolbarStrip"
+	add_child(header_strip)
+
 	var header := HBoxContainer.new()
-	header.add_theme_constant_override("separation", 4)
-	add_child(header)
+	header.add_theme_constant_override("separation", 6)
+	header_strip.add_child(header)
+
 	var title := Label.new()
 	title.text = "共享黑板"
-	title.add_theme_font_size_override("font_size", 16)
+	title.theme_type_variation = &"SectionTitle"
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	header.add_child(title)
+
 	_runtime_toggle = Button.new()
 	_runtime_toggle.toggle_mode = true
 	_runtime_toggle.tooltip_text = "选择运行实例并查看字段当前值"
-	_runtime_toggle.theme_type_variation = "TimelineQuietButton"
+	_runtime_toggle.theme_type_variation = &"ToolbarButton"
 	_runtime_toggle.toggled.connect(_set_monitoring)
 	header.add_child(_runtime_toggle)
+
 	_schema_button = Button.new()
+	_schema_button.theme_type_variation = &"ToolbarButton"
 	_schema_button.pressed.connect(func() -> void: create_requested.emit())
 	header.add_child(_schema_button)
+
 	_add_button = MenuButton.new()
 	_add_button.text = "+ 新增 ▾"
 	_add_button.tooltip_text = "选择要创建的变量类型"
-	_add_button.theme_type_variation = "TimelinePrimaryButton"
+	_add_button.add_theme_color_override("font_color", Color.WHITE)
+	_add_button.add_theme_color_override("font_hover_color", Color.WHITE)
+	_add_button.add_theme_stylebox_override("normal", WorkspaceTheme.surface(WorkspaceTheme.ACCENT, Color("1c6ad0"), WorkspaceTheme.RADIUS_SM, Vector2(10, 4)))
+	_add_button.add_theme_stylebox_override("hover", WorkspaceTheme.surface(WorkspaceTheme.ACCENT_GLOW, WorkspaceTheme.ACCENT, WorkspaceTheme.RADIUS_SM, Vector2(10, 4)))
+	_add_button.add_theme_stylebox_override("pressed", WorkspaceTheme.surface(WorkspaceTheme.ACCENT.darkened(0.1), WorkspaceTheme.ACCENT_GLOW, WorkspaceTheme.RADIUS_SM, Vector2(10, 4)))
 	header.add_child(_add_button)
 	var add_menu := _add_button.get_popup()
 	for index in LABELS.size():
 		add_menu.add_item(LABELS[index], index)
 	add_menu.id_pressed.connect(_add)
+
+	# Padded body container
+	var margin := MarginContainer.new()
+	margin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	margin.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	margin.add_theme_constant_override("margin_left", 10)
+	margin.add_theme_constant_override("margin_right", 10)
+	margin.add_theme_constant_override("margin_top", 8)
+	margin.add_theme_constant_override("margin_bottom", 10)
+	add_child(margin)
+
+	var body := VBoxContainer.new()
+	body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	body.add_theme_constant_override("separation", 8)
+	margin.add_child(body)
 
 	_instances = OptionButton.new()
 	_instances.fit_to_longest_item = false
@@ -75,7 +117,7 @@ func _ready() -> void:
 	_instances.item_selected.connect(func(index: int) -> void:
 		_selected_instance = _candidates[index - 1].key if index > 0 and index <= _candidates.size() else ""
 		_render_current_values())
-	add_child(_instances)
+	body.add_child(_instances)
 
 	_list = Tree.new()
 	_list.hide_root = true
@@ -85,24 +127,19 @@ func _ready() -> void:
 	_list.custom_minimum_size.y = 100
 	_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_list.add_theme_constant_override("v_separation", 5)
-	_list.add_theme_color_override("font_color", WorkspaceTheme.TEXT)
-	_list.add_theme_color_override("title_button_color", WorkspaceTheme.MUTED)
-	_list.add_theme_stylebox_override("panel", WorkspaceTheme.surface(WorkspaceTheme.ROW, WorkspaceTheme.LINE, 6, Vector2(6, 5)))
-	var column_header := WorkspaceTheme.surface(WorkspaceTheme.HEADER, Color.TRANSPARENT, 4, Vector2(8, 4))
-	for state in ["normal", "hover", "pressed"]:
-		_list.add_theme_stylebox_override("title_button_" + state, column_header)
-	_list.add_theme_stylebox_override("selected", WorkspaceTheme.surface(WorkspaceTheme.ROW_ACTIVE, Color.TRANSPARENT, 4))
-	_list.add_theme_stylebox_override("selected_focus", WorkspaceTheme.surface(WorkspaceTheme.ROW_ACTIVE, WorkspaceTheme.ACCENT.darkened(0.35), 4))
 	_list.gui_input.connect(_on_list_input)
+	_list.item_selected.connect(_sync_selection_card)
+	_list.nothing_selected.connect(_sync_selection_card)
 	_list.item_edited.connect(_on_cell_edited)
 	_list.button_clicked.connect(_on_lock_clicked)
 	_list.set_drag_forwarding(_get_field_drag, _can_drop_field, _drop_field)
-	add_child(_list)
+	body.add_child(_list)
 	if Engine.is_editor_hint():
 		var editor := EditorInterface.get_base_control()
-		_handle_icon = editor.get_theme_icon("TripleBar", "EditorIcons")
-		_lock_icon = editor.get_theme_icon("Lock", "EditorIcons")
-		_unlock_icon = editor.get_theme_icon("Unlock", "EditorIcons")
+		if editor != null:
+			_handle_icon = editor.get_theme_icon("TripleBar", "EditorIcons")
+			_lock_icon = editor.get_theme_icon("Lock", "EditorIcons")
+			_unlock_icon = editor.get_theme_icon("Unlock", "EditorIcons")
 
 	_field_menu = PopupMenu.new()
 	add_child(_field_menu)
@@ -117,24 +154,112 @@ func _ready() -> void:
 	_field_menu.id_pressed.connect(_on_field_action)
 	visibility_changed.connect(func() -> void:
 		if not is_visible_in_tree():
-			_field_menu.hide()
-			_add_button.get_popup().hide())
+			_hide_popups())
 
 	_empty = Label.new()
-	_empty.theme_type_variation = "TimelineMutedLabel"
+	_empty.theme_type_variation = &"TimelineMutedLabel"
 	_empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_empty.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_empty.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	add_child(_empty)
+	body.add_child(_empty)
+
+	# Selected field metadata card (type & permission pills + destructive DangerButton)
+	_selection_card = PanelContainer.new()
+	_selection_card.theme_type_variation = &"SurfaceCard"
+	_selection_card.hide()
+	body.add_child(_selection_card)
+
+	var sel_row := HBoxContainer.new()
+	sel_row.add_theme_constant_override("separation", 6)
+	_selection_card.add_child(sel_row)
+
+	_selection_name = Label.new()
+	_selection_name.theme_type_variation = &"SectionTitle"
+	_selection_name.clip_text = true
+	_selection_name.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_selection_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	sel_row.add_child(_selection_name)
+
+	_selection_type_pill = PanelContainer.new()
+	_selection_type_pill.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	sel_row.add_child(_selection_type_pill)
+
+	_selection_type_label = Label.new()
+	_selection_type_label.add_theme_font_size_override("font_size", 11)
+	_selection_type_pill.add_child(_selection_type_label)
+
+	_selection_perm_pill = PanelContainer.new()
+	_selection_perm_pill.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	sel_row.add_child(_selection_perm_pill)
+
+	_selection_perm_label = Label.new()
+	_selection_perm_label.add_theme_font_size_override("font_size", 11)
+	_selection_perm_pill.add_child(_selection_perm_label)
+
+	_delete_button = Button.new()
+	_delete_button.text = "删除"
+	_delete_button.theme_type_variation = &"DangerButton"
+	_delete_button.tooltip_text = "删除当前选中的黑板变量"
+	_delete_button.pressed.connect(_delete_selected_field)
+	sel_row.add_child(_delete_button)
 
 	_status = Label.new()
 	_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_status.add_theme_color_override("font_color", WorkspaceTheme.CONFLICT)
-	add_child(_status)
+	_status.add_theme_color_override("font_color", WorkspaceTheme.DANGER)
+	body.add_child(_status)
 	_set_status("")
 	_set_monitoring(false)
 	set_schema(schema)
 	set_runtime_snapshots([])
+
+func _enter_tree() -> void:
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_flags_vertical = Control.SIZE_EXPAND_FILL
+	if is_instance_valid(_list):
+		_refresh_fields.call_deferred()
+
+func _exit_tree() -> void:
+	# Preserve schema, runtime context, snapshots, and bindings across reparenting.
+	_hide_popups()
+
+func prepare_for_reparent() -> void:
+	_hide_popups()
+	if is_instance_valid(_list):
+		_saved_scroll = _list.get_scroll()
+		_has_saved_scroll = true
+
+func after_reparent() -> void:
+	owner = null
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_flags_vertical = Control.SIZE_EXPAND_FILL
+	theme = WorkspaceTheme.workspace()
+	if is_instance_valid(_list):
+		_refresh_fields.call_deferred()
+		if _has_saved_scroll:
+			_restore_saved_scroll.call_deferred()
+
+func _restore_saved_scroll() -> void:
+	if not _has_saved_scroll or not is_instance_valid(_list):
+		return
+	var pos := _saved_scroll
+	_has_saved_scroll = false
+	for child in _list.get_children(true):
+		if child is HScrollBar:
+			child.value = pos.x
+		elif child is VScrollBar:
+			child.value = pos.y
+
+func _hide_popups() -> void:
+	if is_instance_valid(_field_menu): _field_menu.hide()
+	if is_instance_valid(_add_button):
+		var add_popup := _add_button.get_popup()
+		if is_instance_valid(add_popup): add_popup.hide()
+	if is_instance_valid(_instances):
+		var inst_popup := _instances.get_popup()
+		if is_instance_valid(inst_popup): inst_popup.hide()
+	if is_instance_valid(_list):
+		for child in _list.get_children(true):
+			if child is Popup and child.visible: child.hide()
 
 func set_schema(value: Resource) -> void:
 	var changed := schema != value
@@ -149,8 +274,7 @@ func set_schema(value: Resource) -> void:
 		_menu_key = null
 		_select_after_refresh = null
 		_list.deselect_all()
-		_field_menu.hide()
-		_add_button.get_popup().hide()
+		_hide_popups()
 		_set_status("")
 		_set_monitoring(false)
 	_empty.text = "还没有字段" if bound else "尚未绑定黑板"
@@ -158,6 +282,7 @@ func set_schema(value: Resource) -> void:
 	_refresh_fields.call_deferred()
 
 func _refresh_fields() -> void:
+	if not is_instance_valid(_list): return
 	var fields: Dictionary = schema.fields if schema != null else {}
 	var order: Array = schema.ordered_keys() if schema != null else []
 	if schema != _rendered_schema or fields != _rendered_fields or order != _rendered_order:
@@ -181,6 +306,7 @@ func _set_monitoring(expanded: bool) -> void:
 	_render_values()
 
 func _render_values() -> void:
+	if not is_instance_valid(_list): return
 	var fields: Dictionary = schema.fields if schema != null else {}
 	_rendered_schema = schema
 	_rendered_fields = fields.duplicate(true)
@@ -217,8 +343,11 @@ func _render_values() -> void:
 			item.set_text(Column.DEFAULT_VALUE, "无效定义")
 			continue
 		var field: Dictionary = fields[key]
-		var type_index: int = Types.SUPPORTED.find(field.get("type"))
+		var value_type := int(field.get("type", TYPE_NIL))
+		var type_index: int = Types.SUPPORTED.find(value_type)
 		var field_type: String = LABELS[type_index] if type_index >= 0 else "无效类型"
+		item.set_icon(Column.FIELD, _type_dot_texture())
+		item.set_icon_modulate(Column.FIELD, WorkspaceTheme.pin_color(value_type))
 		var writable: bool = bool(field.get("writable", true))
 		var permission := "允许蓝图写入" if writable else "蓝图只读"
 		item.set_tooltip_text(Column.FIELD, "%s\n%s · %s\n双击重命名" % [key, field_type, permission])
@@ -226,12 +355,74 @@ func _render_values() -> void:
 		if icon != null:
 			var tooltip := "允许蓝图写入，点击锁定" if writable else "蓝图只读，点击解锁"
 			item.add_button(Column.FIELD, icon, 0, false, tooltip)
-		if field.get("type") == TYPE_BOOL:
+		if value_type == TYPE_BOOL:
 			item.set_cell_mode(Column.DEFAULT_VALUE, TreeItem.CELL_MODE_CHECK)
+		item.set_custom_font(Column.DEFAULT_VALUE, WorkspaceTheme.mono_font())
+		item.set_custom_font_size(Column.DEFAULT_VALUE, 11)
+		item.set_custom_bg_color(Column.DEFAULT_VALUE, WorkspaceTheme.INPUT_BG)
+		if _list.columns > Column.CURRENT_VALUE:
+			item.set_custom_font(Column.CURRENT_VALUE, WorkspaceTheme.mono_font())
+			item.set_custom_font_size(Column.CURRENT_VALUE, 11)
+			item.set_custom_bg_color(Column.CURRENT_VALUE, WorkspaceTheme.INPUT_BG)
 		item.set_editable(Column.DEFAULT_VALUE, type_index >= 0)
 		_set_cell_value(item, field.get("default"))
 	_render_current_values()
 	_list.ensure_cursor_is_visible()
+	_sync_selection_card()
+
+func _sync_selection_card() -> void:
+	if not is_instance_valid(_selection_card) or not is_instance_valid(_list):
+		return
+	var item := _list.get_selected()
+	if item == null or schema == null or not schema.fields.has(item.get_metadata(Column.FIELD)):
+		_selection_card.hide()
+		return
+	var key: Variant = item.get_metadata(Column.FIELD)
+	var field: Variant = schema.fields.get(key)
+	_selection_name.text = str(key)
+	var type_index: int = Types.SUPPORTED.find(field.get("type")) if field is Dictionary else -1
+	var type_text: String = LABELS[type_index] if type_index >= 0 else "无效类型"
+	var type_accent := _type_accent_color(field.get("type", TYPE_NIL) if field is Dictionary else TYPE_NIL)
+	_selection_type_label.text = type_text
+	_selection_type_label.add_theme_color_override("font_color", type_accent)
+	_selection_type_pill.add_theme_stylebox_override("panel", WorkspaceTheme.pill_surface(Color(type_accent.r, type_accent.g, type_accent.b, 0.14), Color(type_accent.r, type_accent.g, type_accent.b, 0.35), Vector2(8, 2)))
+	var writable: bool = field is Dictionary and bool(field.get("writable", true))
+	var perm_accent := WorkspaceTheme.SUCCESS if writable else WorkspaceTheme.MUTED
+	_selection_perm_label.text = "可写" if writable else "只读"
+	_selection_perm_label.add_theme_color_override("font_color", perm_accent)
+	_selection_perm_pill.add_theme_stylebox_override("panel", WorkspaceTheme.pill_surface(Color(perm_accent.r, perm_accent.g, perm_accent.b, 0.12), Color(perm_accent.r, perm_accent.g, perm_accent.b, 0.30), Vector2(8, 2)))
+	_selection_card.show()
+
+func _type_accent_color(value_type: int) -> Color:
+	return WorkspaceTheme.pin_color(value_type)
+
+
+var _dot_tex: Texture2D
+func _type_dot_texture() -> Texture2D:
+	if _dot_tex == null:
+		var img := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+		img.fill(Color(0, 0, 0, 0))
+		var center := Vector2(3.5, 3.5)
+		for y in 8:
+			for x in 8:
+				var d := Vector2(x, y).distance_to(center)
+				if d <= 3.6:
+					var a := clampf(4.0 - d, 0.0, 1.0)
+					img.set_pixel(x, y, Color(1.0, 1.0, 1.0, a))
+		_dot_tex = ImageTexture.create_from_image(img)
+	return _dot_tex
+
+func _delete_selected_field() -> void:
+	if not is_instance_valid(_list) or schema == null: return
+	var item := _list.get_selected()
+	if item == null: return
+	var key: Variant = item.get_metadata(Column.FIELD)
+	if not schema.fields.has(key): return
+	var fields: Dictionary = schema.fields.duplicate(true)
+	fields.erase(key)
+	var order: Array = schema.ordered_keys()
+	order.erase(key)
+	_commit(fields, "删除黑板变量", order)
 
 func _set_cell_value(item: TreeItem, value: Variant) -> void:
 	var display := value_text(value)
@@ -244,15 +435,19 @@ func _set_cell_value(item: TreeItem, value: Variant) -> void:
 	item.set_tooltip_text(Column.DEFAULT_VALUE, "%s\n%s" % [display, hint] if item.is_editable(Column.DEFAULT_VALUE) else display)
 
 func _render_current_values() -> void:
-	if _list.columns <= Column.CURRENT_VALUE: return
+	if not is_instance_valid(_list) or _list.columns <= Column.CURRENT_VALUE: return
+	var root := _list.get_root()
+	if root == null: return
 	var current := current_values()
-	var item := _list.get_root().get_first_child()
+	var item := root.get_first_child()
 	while item != null:
 		var key: Variant = item.get_metadata(Column.FIELD)
-		var display := value_text(current[key]) if current.has(key) else "—"
+		var has_live := current.has(key)
+		var display := value_text(current[key]) if has_live else "—"
 		if item.get_text(Column.CURRENT_VALUE) != display:
 			item.set_text(Column.CURRENT_VALUE, display)
 			item.set_tooltip_text(Column.CURRENT_VALUE, display)
+		item.set_custom_color(Column.CURRENT_VALUE, WorkspaceTheme.SUCCESS if has_live else WorkspaceTheme.MUTED)
 		item = item.get_next()
 
 func current_values() -> Dictionary:
@@ -396,9 +591,10 @@ func _get_field_drag(position: Vector2) -> Variant:
 	if not schema.fields.has(key): return null
 	if get_viewport().gui_is_dragging():
 		var preview := PanelContainer.new()
-		preview.add_theme_stylebox_override("panel", WorkspaceTheme.surface(WorkspaceTheme.ROW_ACTIVE, WorkspaceTheme.LINE, 4, Vector2(8, 4)))
+		preview.add_theme_stylebox_override("panel", WorkspaceTheme.pill_surface(WorkspaceTheme.SURFACE_ELEVATED, WorkspaceTheme.ACCENT, Vector2(10, 4)))
 		var label := Label.new()
 		label.text = str(key)
+		label.add_theme_color_override("font_color", WorkspaceTheme.TEXT)
 		preview.add_child(label)
 		_list.set_drag_preview(preview)
 	return {"kind": Types.FIELD_DRAG_KIND, "schema": schema, "key": key}

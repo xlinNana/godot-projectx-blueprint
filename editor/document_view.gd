@@ -20,46 +20,73 @@ var blackboard_panel: Control
 ## The workspace reparents only the active blackboard into its shared sidebar.
 var blackboard_home: Control
 var _standalone: bool = false
+var _status_bar: PanelContainer
 var _status: Label
 var _status_message: String = ""
 var _status_is_error: bool = false
 var _surface: StyleBoxFlat
 var _debug_bar: PanelContainer
+var _debug_badge_pill: PanelContainer
+var _debug_badge: Label
 var _debug_instances: OptionButton
 var _debug_info_label: Label
 var _debug_snapshots: Array = []
 var _debug_candidates: Array = []
 var _debug_selected_actor: String = ""
+var _last_handled_event_id: int = -1
+var _reparenting: bool = false
 
 
 func _ready() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	theme = WorkspaceTheme.workspace()
-	add_theme_constant_override("separation", 6)
-	_surface = WorkspaceTheme.surface(WorkspaceTheme.BG, Color.TRANSPARENT, 0)
+	add_theme_constant_override("separation", 0)
+	_surface = WorkspaceTheme.flat_surface(WorkspaceTheme.BG)
+
+	# Top context ToolbarStrip
+	var context_strip := PanelContainer.new()
+	context_strip.theme_type_variation = &"ToolbarStrip"
+	add_child(context_strip)
+
 	var context_tools := HBoxContainer.new()
-	add_child(context_tools)
+	context_tools.add_theme_constant_override("separation", 6)
+	context_strip.add_child(context_tools)
+
 	var choose_context := Button.new()
 	choose_context.text = "对象配置…"
+	choose_context.theme_type_variation = &"ToolbarButton"
 	choose_context.pressed.connect(func() -> void:
 		if is_instance_valid(owner_editor): owner_editor._choose_entity_profile(document))
 	context_tools.add_child(choose_context)
+
 	var inspect_context := Button.new()
 	inspect_context.text = "配置属性"
+	inspect_context.theme_type_variation = &"ToolbarButton"
 	inspect_context.pressed.connect(func() -> void:
 		if is_instance_valid(owner_editor) and owner_editor.entity_profile != null: _inspect(owner_editor.entity_profile))
 	context_tools.add_child(inspect_context)
+
+	context_tools.add_child(VSeparator.new())
+
 	var context_label := Label.new()
 	context_label.name = "EntityContext"
+	context_label.theme_type_variation = &"SectionTitle"
+	context_label.add_theme_font_size_override("font_size", 12)
+	context_label.clip_text = true
+	context_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	context_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	context_tools.add_child(context_label)
+
 	var split := VBoxContainer.new()
 	split.name = "BlueprintDocumentWorkspace"
+	split.add_theme_constant_override("separation", 0)
 	split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	add_child(split)
+
 	_build_runtime_debug_bar(split)
+
 	editor = GraphEditor.new()
 	editor.name = "BlueprintDocumentEditor"
 	editor.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -73,6 +100,7 @@ func _ready() -> void:
 	editor.back_requested.connect(_show_owner_fsm)
 	editor.inspect_requested.connect(_inspect)
 	editor.edit_requested.connect(_edit)
+
 	blackboard_panel = BlackboardPanel.new()
 	blackboard_panel.name = "BlueprintDocumentBlackboard"
 	blackboard_home = VBoxContainer.new()
@@ -83,13 +111,36 @@ func _ready() -> void:
 	blackboard_panel.custom_minimum_size.x = 280
 	blackboard_panel.create_requested.connect(_create_blackboard)
 	blackboard_panel.edit_requested.connect(_edit)
+
+	_status_bar = PanelContainer.new()
+	_status_bar.add_theme_stylebox_override("panel", WorkspaceTheme.flat_surface(WorkspaceTheme.BG_DEEP, Vector2(10, 4)))
+	_status_bar.hide()
+	add_child(_status_bar)
+
 	_status = Label.new()
 	_status.name = "BlueprintDocumentStatus"
+	_status.theme_type_variation = &"TimelineMutedLabel"
 	_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	add_child(_status)
+	_status_bar.add_child(_status)
+
 	item_rect_changed.connect(queue_redraw)
+	visibility_changed.connect(_on_visibility_changed)
 	refresh_view()
 	set_status(_status_message, _status_is_error)
+
+
+func get_config_drawer() -> Control:
+	return editor.config_drawer if is_instance_valid(editor) else null
+
+
+func close_config_drawer() -> void:
+	if is_instance_valid(editor) and editor.has_method("close_config_drawer"):
+		editor.close_config_drawer()
+
+
+func _on_visibility_changed() -> void:
+	if not is_visible_in_tree() and not _reparenting:
+		close_config_drawer()
 
 
 func configure(owning_editor: Control, graph_resource: Resource, path: String, standalone: bool = false) -> void:
@@ -100,9 +151,50 @@ func configure(owning_editor: Control, graph_resource: Resource, path: String, s
 	refresh_view()
 
 
+func _enter_tree() -> void:
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_flags_vertical = Control.SIZE_EXPAND_FILL
+	queue_redraw()
+
+
+func _exit_tree() -> void:
+	_hide_popups()
+	if is_queued_for_deletion():
+		close_config_drawer()
+
+
+func prepare_for_reparent() -> void:
+	_reparenting = true
+	_hide_popups()
+	if is_instance_valid(editor) and editor.has_method("prepare_for_reparent"):
+		editor.prepare_for_reparent()
+
+
+func after_reparent() -> void:
+	_reparenting = false
+	owner = null
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_flags_vertical = Control.SIZE_EXPAND_FILL
+	theme = WorkspaceTheme.workspace()
+	if is_instance_valid(editor) and editor.has_method("after_reparent"):
+		editor.after_reparent()
+	queue_redraw()
+
+
+func _hide_popups() -> void:
+	if is_instance_valid(_debug_instances):
+		var popup := _debug_instances.get_popup()
+		if is_instance_valid(popup):
+			popup.hide()
+
+
 func park_blackboard() -> void:
 	if not is_instance_valid(blackboard_home) or not is_instance_valid(blackboard_panel): return
-	if blackboard_panel.get_parent() != blackboard_home: blackboard_panel.reparent(blackboard_home)
+	if blackboard_panel.get_parent() != blackboard_home:
+		if blackboard_panel.has_method("prepare_for_reparent"):
+			blackboard_panel.prepare_for_reparent()
+		blackboard_panel.owner = null
+		blackboard_panel.reparent(blackboard_home, false)
 	blackboard_home.hide()
 
 
@@ -147,8 +239,11 @@ func set_status(message: String, is_error: bool = false) -> void:
 	_status_is_error = is_error
 	if not is_instance_valid(_status): return
 	_status.text = message
-	_status.visible = not message.is_empty()
-	_status.add_theme_color_override("font_color", WorkspaceTheme.CONFLICT if is_error else WorkspaceTheme.MUTED)
+	var has_msg := not message.is_empty()
+	_status.visible = has_msg
+	if is_instance_valid(_status_bar):
+		_status_bar.visible = has_msg
+	_status.add_theme_color_override("font_color", WorkspaceTheme.DANGER if is_error else WorkspaceTheme.MUTED)
 
 
 func _focused_line_edits() -> Array[Dictionary]:
@@ -175,11 +270,15 @@ func _edit(resource: Resource, changes: Dictionary, title: String) -> void:
 
 
 func _inspect(resource: Resource) -> void:
+	if is_instance_valid(editor) and editor.has_method("clear_node_selection"):
+		editor.clear_node_selection()
 	if is_instance_valid(owner_editor): owner_editor._inspect(resource, document)
 	inspect_requested.emit(resource)
 
 
 func _create_blackboard() -> void:
+	if is_instance_valid(editor) and editor.has_method("clear_node_selection"):
+		editor.clear_node_selection()
 	if is_instance_valid(owner_editor): owner_editor._create_blackboard(document)
 	refresh_view()
 
@@ -188,12 +287,27 @@ func _show_owner_fsm() -> void:
 	if is_instance_valid(owner_editor): owner_fsm_requested.emit(owner_editor)
 
 
-func _unhandled_key_input(event: InputEvent) -> void:
-	if not is_visible_in_tree() or not is_instance_valid(editor): return
-	if event is InputEventKey and event.pressed and not event.echo and event.shift_pressed \
-			and (event.ctrl_pressed or event.meta_pressed) and event.keycode == KEY_K:
+func handle_shortcut(event: InputEventKey) -> bool:
+	if event == null or not event.pressed or event.echo or not is_instance_valid(editor):
+		return false
+	if event.keycode == KEY_ESCAPE and not event.ctrl_pressed and not event.meta_pressed and not event.alt_pressed:
+		if editor.has_method("handle_escape") and editor.handle_escape():
+			_last_handled_event_id = event.get_instance_id()
+			return true
+	if event.shift_pressed and (event.ctrl_pressed or event.meta_pressed) and event.keycode == KEY_K:
+		_last_handled_event_id = event.get_instance_id()
 		editor.validate_graph()
-		get_viewport().set_input_as_handled()
+		return true
+	return false
+
+
+func _unhandled_key_input(event: InputEvent) -> void:
+	if not is_visible_in_tree(): return
+	if not event is InputEventKey: return
+	if event.get_instance_id() == _last_handled_event_id: return
+	if handle_shortcut(event):
+		var vp := get_viewport()
+		if vp != null: vp.set_input_as_handled()
 
 
 func _draw() -> void:
@@ -203,7 +317,7 @@ func _draw() -> void:
 func _build_runtime_debug_bar(parent: VBoxContainer) -> void:
 	_debug_bar = PanelContainer.new()
 	_debug_bar.name = "BlueprintRuntimeDebugBar"
-	_debug_bar.add_theme_stylebox_override("panel", WorkspaceTheme.surface(Color("161d26"), Color("4a3d28"), 6, Vector2(10, 5)))
+	_debug_bar.add_theme_stylebox_override("panel", WorkspaceTheme.toolbar_strip_surface(WorkspaceTheme.SURFACE_ELEVATED, Color(WorkspaceTheme.WARNING.r, WorkspaceTheme.WARNING.g, WorkspaceTheme.WARNING.b, 0.35), Vector2(10, 5)))
 	_debug_bar.hide()
 	parent.add_child(_debug_bar)
 
@@ -211,11 +325,15 @@ func _build_runtime_debug_bar(parent: VBoxContainer) -> void:
 	row.add_theme_constant_override("separation", 8)
 	_debug_bar.add_child(row)
 
-	var badge := Label.new()
-	badge.text = "● 蓝图运行调试"
-	badge.add_theme_color_override("font_color", Color("ffbe4f"))
-	badge.add_theme_font_size_override("font_size", 12)
-	row.add_child(badge)
+	_debug_badge_pill = PanelContainer.new()
+	_debug_badge_pill.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(_debug_badge_pill)
+
+	_debug_badge = Label.new()
+	_debug_badge.text = "● 蓝图运行调试"
+	_debug_badge.add_theme_font_size_override("font_size", 11)
+	_debug_badge_pill.add_child(_debug_badge)
+	_set_debug_pill_style(WorkspaceTheme.WARNING)
 
 	_debug_instances = OptionButton.new()
 	_debug_instances.custom_minimum_size.x = 180
@@ -231,18 +349,31 @@ func _build_runtime_debug_bar(parent: VBoxContainer) -> void:
 			_refresh_runtime_debug_overlay())
 	row.add_child(_debug_instances)
 
+	row.add_child(VSeparator.new())
+
 	_debug_info_label = Label.new()
 	_debug_info_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_debug_info_label.clip_text = true
 	_debug_info_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_debug_info_label.add_theme_font_size_override("font_size", 12)
+	_debug_info_label.add_theme_color_override("font_color", WorkspaceTheme.TEXT_SECONDARY)
 	row.add_child(_debug_info_label)
 
 	var monitor_btn := Button.new()
 	monitor_btn.text = "实体监控"
+	monitor_btn.theme_type_variation = &"ToolbarButton"
 	monitor_btn.tooltip_text = "打开独立实体监控窗口（属性、Tag、Buff、蓝图变量）"
 	monitor_btn.pressed.connect(func() -> void: entity_monitor_requested.emit(_debug_selected_actor))
 	row.add_child(monitor_btn)
+
+
+func _set_debug_pill_style(accent: Color) -> void:
+	if is_instance_valid(_debug_badge):
+		_debug_badge.add_theme_color_override("font_color", accent)
+	if is_instance_valid(_debug_badge_pill):
+		var bg := Color(accent.r, accent.g, accent.b, 0.14)
+		var border := Color(accent.r, accent.g, accent.b, 0.38)
+		_debug_badge_pill.add_theme_stylebox_override("panel", WorkspaceTheme.pill_surface(bg, border, Vector2(9, 2)))
 
 
 func set_runtime_snapshots(actors: Array, preferred_actor_key: String = "") -> void:
@@ -343,12 +474,25 @@ func _refresh_runtime_debug_overlay() -> void:
 				break
 	if trace.is_empty():
 		editor.clear_runtime_trace()
+		_debug_badge.text = "● 等待触发"
+		_set_debug_pill_style(WorkspaceTheme.MUTED)
 		_debug_info_label.text = "等待触发（尚无执行轨迹）"
 		return
-	editor.set_runtime_trace(trace, int(actor.get("time_msec", 0)), bool(actor.get("paused", false)))
+	var paused := bool(actor.get("paused", false))
+	var is_active := bool(trace.get("active", false))
+	editor.set_runtime_trace(trace, int(actor.get("time_msec", 0)), paused)
+	if paused:
+		_debug_badge.text = "⏸ 已暂停"
+		_set_debug_pill_style(WorkspaceTheme.WARNING)
+	elif is_active:
+		_debug_badge.text = "● 蓝图活跃中"
+		_set_debug_pill_style(WorkspaceTheme.SUCCESS)
+	else:
+		_debug_badge.text = "● 近期已退出"
+		_set_debug_pill_style(WorkspaceTheme.WARNING)
 	var last_event := String(trace.get("last_event", ""))
 	var last_node := String(trace.get("last_node_id", ""))
-	var active_text := "活跃中" if bool(trace.get("active", false)) else "近期已退出"
+	var active_text := "活跃中" if is_active else "近期已退出"
 	var data_count: int = (trace.get("data_edges", {}) as Dictionary).size()
 	var flow_count: int = (trace.get("flow_edges", {}) as Dictionary).size()
 	_debug_info_label.text = "%s · 入口: %s · 节点: %s · 执行线 %d / 传值线 %d" % [

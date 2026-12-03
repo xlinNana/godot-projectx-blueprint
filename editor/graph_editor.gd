@@ -5,6 +5,9 @@ const Compiler = preload("res://addons/projectx_blueprint/compiler.gd")
 const Values = preload("res://addons/projectx_blueprint/editor/blackboard_panel.gd")
 const Types = preload("res://addons/projectx_blueprint/types.gd")
 const Registry = preload("res://addons/projectx_blueprint/registry.gd")
+const WorkspaceTheme = preload("res://addons/projectx_fsm/editor/timeline_theme.gd")
+const IconLibrary = preload("res://addons/projectx_fsm/editor/icon_library.gd")
+const ConfigDrawer = preload("res://addons/projectx_fsm/editor/config_drawer.gd")
 const KINDS = ["entry", "constant", "read", "write", "variable", "set_variable", "argument", "add", "less", "equal", "branch", "call", "emit"]
 const NAMES = ["事件入口", "常量", "读取黑板", "写入黑板", "读取私有变量", "写入私有变量", "事件参数", "加法", "小于", "相等", "条件分支", "业务调用", "发送事件"]
 const PORT_LABELS = {"@in": "执行", "out": "继续", "value": "数值", "condition": "条件", "true": "为真", "false": "为假", "success": "成功", "failure": "失败", "message": "内容", "a": "A", "b": "B"}
@@ -27,15 +30,23 @@ class PortGraphEdit extends GraphEdit:
 		_port_hint = Label.new()
 		_port_hint.name = "PortTypeHint"
 		_port_hint.theme_type_variation = &"TooltipLabel"
-		_port_hint.add_theme_stylebox_override("normal", get_theme_stylebox("panel", "TooltipPanel"))
+		_sync_hint_style()
 		_port_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		_port_hint.z_index = 1
 		_port_hint.hide()
 		add_child(_port_hint)
+		theme_changed.connect(_sync_hint_style)
 		gui_input.connect(_update_port_hint)
 		mouse_exited.connect(_port_hint.hide)
 		visibility_changed.connect(_port_hint.hide)
 		scroll_offset_changed.connect(func(_offset: Vector2) -> void: _port_hint.hide())
+
+	func _draw() -> void:
+		draw_texture_rect(WorkspaceTheme.vignette_texture(), Rect2(Vector2.ZERO, size), false)
+
+	func _sync_hint_style() -> void:
+		if not is_instance_valid(_port_hint): return
+		_port_hint.add_theme_stylebox_override("normal", get_theme_stylebox("panel", "TooltipPanel"))
 
 	func _update_port_hint(event: InputEvent) -> void:
 		if event is InputEventMouseButton:
@@ -121,7 +132,24 @@ signal edit_requested(resource: Resource, changes: Dictionary, title: String)
 var document: Resource
 var schema: Resource
 var canvas: PortGraphEdit
+var config_drawer: ConfigDrawer
 var selected_id: String = ""
+var _canvas_stack: Control
+var _node_form_parking: Control
+var _node_form: VBoxContainer
+var _node_id_label: Label
+var _key_section: VBoxContainer
+var _key_label: Label
+var _key_hint: Label
+var _type_section: VBoxContainer
+var _type_label: Label
+var _type_hint: Label
+var _value_section: VBoxContainer
+var _value_label: Label
+var _branch_hint: Label
+var _form_status: Label
+var _apply_button: Button
+var _delete_node_button: Button
 var _name: LineEdit
 var _heading: Label
 var _palette: OptionButton
@@ -145,20 +173,43 @@ var _debug_snapshot_time_msec: int = 0
 var _debug_snapshot_local_msec: int = 0
 var _debug_paused: bool = false
 var _debug_anim_time: float = 0.0
+var _drag_info: Dictionary = {}
 var _rebuild_generation: int = 0
+var _edges_connected_generation: int = -1
+var _reparent_scroll: Vector2 = Vector2.ZERO
+var _reparent_zoom: float = 1.0
+var _has_reparent_view: bool = false
+var _suppress_selection_events: bool = false
+var _syncing_form: bool = false
+var _open_drawer_on_rebuild: bool = false
+var _menu_target_id: String = ""
 
 func _ready() -> void:
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
+	add_theme_constant_override("separation", 0)
+
+	# Top blueprint toolbar strip
+	var toolbar_strip := PanelContainer.new()
+	toolbar_strip.theme_type_variation = &"ToolbarStrip"
+	add_child(toolbar_strip)
+
 	var toolbar := HBoxContainer.new()
-	add_child(toolbar)
+	toolbar.add_theme_constant_override("separation", 8)
+	toolbar_strip.add_child(toolbar)
+
 	_back_button = Button.new()
 	_back_button.text = "← 返回动作时间轴"
+	_back_button.theme_type_variation = &"ToolbarButton"
 	_back_button.pressed.connect(func() -> void: back_requested.emit())
 	toolbar.add_child(_back_button)
+
 	_heading = Label.new()
+	_heading.theme_type_variation = &"SectionTitle"
 	toolbar.add_child(_heading)
+
 	_name = LineEdit.new()
-	_name.custom_minimum_size.x = 180
+	_name.custom_minimum_size = Vector2(180, 28)
 	_name.placeholder_text = "蓝图名称"
 	_name.text_submitted.connect(_rename)
 	_name.focus_exited.connect(func() -> void: _rename(_name.text))
@@ -167,10 +218,19 @@ func _ready() -> void:
 	for label in NAMES: _palette.add_item(label)
 	add_child(_palette)
 	_palette.hide()
+	_canvas_stack = Control.new()
+	_canvas_stack.name = "BlueprintCanvasStack"
+	_canvas_stack.clip_contents = true
+	_canvas_stack.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_canvas_stack.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	add_child(_canvas_stack)
+
 	canvas = PortGraphEdit.new()
 	canvas.custom_minimum_size = Vector2(480, 250)
+	canvas.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	canvas.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	canvas.right_disconnects = true
+	canvas.connection_lines_thickness = 3.0
 	# GraphEdit gates connection_request by slot type. Advertise the same
 	# conversion pairs the compiler accepts so a mouse drag actually reaches the
 	# editor callback for conversions such as float -> int.
@@ -182,8 +242,15 @@ func _ready() -> void:
 	canvas.disconnection_request.connect(_disconnect)
 	canvas.delete_nodes_request.connect(_delete_nodes)
 	canvas.popup_request.connect(_popup_nodes)
+	canvas.connection_drag_started.connect(_on_connection_drag_started)
+	canvas.connection_drag_ended.connect(_on_connection_drag_ended)
+	canvas.gui_input.connect(_on_canvas_gui_input)
+	canvas.scroll_offset_changed.connect(func(_offset: Vector2) -> void:
+		if not _drag_info.is_empty() and is_instance_valid(_debug_layer):
+			_debug_layer.queue_redraw())
 	canvas.set_drag_forwarding(Callable(), _can_drop_blackboard_field, _drop_blackboard_field)
-	add_child(canvas)
+	_canvas_stack.add_child(canvas)
+	canvas.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_marker_layer = Control.new()
 	_marker_layer.name = "ConversionMarkers"
 	_marker_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -192,14 +259,42 @@ func _ready() -> void:
 	_debug_layer = DebugOverlayLayer.new()
 	_debug_layer.name = "RuntimeDebugOverlay"
 	_debug_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_debug_layer.draw_callback = _draw_runtime_debug
+	_debug_layer.draw_callback = _draw_overlay_layer
 	canvas.add_child(_debug_layer)
 	_debug_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	config_drawer = ConfigDrawer.new()
+	config_drawer.name = "BlueprintConfigDrawer"
+	_canvas_stack.add_child(config_drawer)
+	config_drawer.bind_graph_menu_avoidance(canvas)
+	config_drawer.closed.connect(_on_drawer_closed)
+	config_drawer.content_detached.connect(_on_drawer_content_detached)
+
+	_build_node_config_form()
+
 	_node_menu = PopupMenu.new()
 	add_child(_node_menu)
 	_node_menu.id_pressed.connect(func(id: int) -> void:
 		if id == 100: delete_selected()
-		elif id == 101: inspect_requested.emit(document)
+		elif id == 101:
+			clear_node_selection()
+			inspect_requested.emit(document)
+		elif id == 102:
+			var target_id := _menu_target_id
+			if target_id.is_empty():
+				var ids := _selected_node_ids()
+				if not ids.is_empty(): target_id = ids[0]
+			if not target_id.is_empty():
+				_deselect_all_nodes()
+				var visual := _visual_name(target_id)
+				if visual != &"":
+					var gn := canvas.get_node_or_null(NodePath(String(visual))) as GraphNode
+					if gn != null:
+						var prev_suppress := _suppress_selection_events
+						_suppress_selection_events = true
+						gn.selected = true
+						_suppress_selection_events = prev_suppress
+				_select(target_id, true)
 		else:
 			_palette.select(id)
 			_spawn_position = _canvas_to_graph(_menu_position)
@@ -211,23 +306,195 @@ func _ready() -> void:
 	_field_drop_menu.id_pressed.connect(_add_blackboard_node)
 	visibility_changed.connect(func() -> void:
 		if not is_visible_in_tree(): _cancel_blackboard_drop())
-	var config := HBoxContainer.new()
-	add_child(config)
+
+	# Bottom status footer
+	var status_strip := PanelContainer.new()
+	status_strip.add_theme_stylebox_override("panel", WorkspaceTheme.flat_surface(WorkspaceTheme.BG_DEEP, Vector2(10, 4)))
+	add_child(status_strip)
+	_status = Label.new()
+	_status.theme_type_variation = &"TimelineMutedLabel"
+	_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	status_strip.add_child(_status)
+
+func _build_node_config_form() -> void:
+	_node_form_parking = Control.new()
+	_node_form_parking.name = "BlueprintNodeFormParking"
+	_node_form_parking.hide()
+	add_child(_node_form_parking)
+
+	_node_form = VBoxContainer.new()
+	_node_form.name = "BlueprintNodeConfigForm"
+	_node_form.add_theme_constant_override("separation", 10)
+	_node_form.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_node_form_parking.add_child(_node_form)
+
+	_node_id_label = Label.new()
+	_node_id_label.name = "NodeIdLabel"
+	_node_id_label.theme_type_variation = &"TimelineMutedLabel"
+	_node_id_label.add_theme_font_override("font", WorkspaceTheme.mono_font())
+	_node_id_label.add_theme_font_size_override("font_size", 11)
+	_node_id_label.clip_text = true
+	_node_id_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_node_form.add_child(_node_id_label)
+
+	_key_section = VBoxContainer.new()
+	_key_section.name = "NodeKeySection"
+	_key_section.add_theme_constant_override("separation", 4)
+	_node_form.add_child(_key_section)
+
+	_key_label = Label.new()
+	_key_label.theme_type_variation = &"SectionTitle"
+	_key_label.add_theme_font_size_override("font_size", 12)
+	_key_section.add_child(_key_label)
+
 	_key = LineEdit.new()
+	_key.name = "NodeKeyInput"
 	_key.placeholder_text = "字段名 / 事件名 / 能力标识"
-	_key.custom_minimum_size.x = 210
-	config.add_child(_key)
+	_key.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_key.text_submitted.connect(func(_t: String) -> void: _apply_config())
+	_key_section.add_child(_key)
+
+	_key_hint = Label.new()
+	_key_hint.theme_type_variation = &"TimelineMutedLabel"
+	_key_hint.add_theme_font_size_override("font_size", 11)
+	_key_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_key_section.add_child(_key_hint)
+
+	_type_section = VBoxContainer.new()
+	_type_section.name = "NodeTypeSection"
+	_type_section.add_theme_constant_override("separation", 4)
+	_node_form.add_child(_type_section)
+
+	_type_label = Label.new()
+	_type_label.theme_type_variation = &"SectionTitle"
+	_type_label.add_theme_font_size_override("font_size", 12)
+	_type_section.add_child(_type_label)
+
 	_type = OptionButton.new()
+	_type.name = "NodeTypeSelect"
+	_type.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	for label in Values.LABELS: _type.add_item(label)
-	config.add_child(_type)
+	_type.item_selected.connect(_on_type_selected)
+	_type_section.add_child(_type)
+
+	_type_hint = Label.new()
+	_type_hint.theme_type_variation = &"TimelineMutedLabel"
+	_type_hint.add_theme_font_size_override("font_size", 11)
+	_type_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_type_section.add_child(_type_hint)
+
+	_value_section = VBoxContainer.new()
+	_value_section.name = "NodeValueSection"
+	_value_section.add_theme_constant_override("separation", 4)
+	_node_form.add_child(_value_section)
+
+	_value_label = Label.new()
+	_value_label.text = "常量值"
+	_value_label.theme_type_variation = &"SectionTitle"
+	_value_label.add_theme_font_size_override("font_size", 12)
+	_value_section.add_child(_value_label)
+
 	_value = LineEdit.new()
+	_value.name = "NodeValueInput"
 	_value.placeholder_text = "常量值"
 	_value.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	config.add_child(_value)
-	_button(config, "应用节点配置", _apply_config)
-	_status = Label.new()
-	_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	add_child(_status)
+	_value.text_submitted.connect(func(_t: String) -> void: _apply_config())
+	_value_section.add_child(_value)
+
+	_branch_hint = Label.new()
+	_branch_hint.name = "BranchNodeHint"
+	_branch_hint.text = "条件分支节点根据布尔输入「条件」分流至「为真」或「为假」执行出口，无需额外参数配置。"
+	_branch_hint.theme_type_variation = &"TimelineMutedLabel"
+	_branch_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_branch_hint.hide()
+	_node_form.add_child(_branch_hint)
+
+	_form_status = Label.new()
+	_form_status.name = "NodeFormStatus"
+	_form_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_form_status.add_theme_color_override("font_color", WorkspaceTheme.DANGER)
+	_form_status.hide()
+	_node_form.add_child(_form_status)
+
+	var actions := HBoxContainer.new()
+	actions.add_theme_constant_override("separation", 8)
+	_node_form.add_child(actions)
+
+	_apply_button = Button.new()
+	_apply_button.name = "ApplyNodeConfigButton"
+	_apply_button.text = "应用节点配置"
+	_apply_button.theme_type_variation = &"TimelinePrimaryButton"
+	_apply_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_apply_button.pressed.connect(_apply_config)
+	actions.add_child(_apply_button)
+
+	_delete_node_button = Button.new()
+	_delete_node_button.name = "DeleteNodeButton"
+	_delete_node_button.text = "删除节点"
+	_delete_node_button.theme_type_variation = &"DangerButton"
+	_delete_node_button.pressed.connect(delete_selected)
+	actions.add_child(_delete_node_button)
+
+func _enter_tree() -> void:
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_flags_vertical = Control.SIZE_EXPAND_FILL
+	if document != null and is_instance_valid(canvas) and _edges_connected_generation != _rebuild_generation:
+		_connect_edges.call_deferred(_rebuild_generation)
+	if is_instance_valid(_debug_layer):
+		_debug_layer.queue_redraw()
+
+func _exit_tree() -> void:
+	_hide_popups()
+	_cancel_blackboard_drop()
+	if is_queued_for_deletion() and is_instance_valid(config_drawer) and config_drawer.get_content() != null:
+		config_drawer.detach_content()
+
+func prepare_for_reparent() -> void:
+	_hide_popups()
+	_cancel_blackboard_drop()
+	if is_instance_valid(canvas):
+		_reparent_scroll = canvas.scroll_offset
+		_reparent_zoom = canvas.zoom
+		_has_reparent_view = true
+
+func after_reparent() -> void:
+	owner = null
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_flags_vertical = Control.SIZE_EXPAND_FILL
+	if _has_reparent_view and is_instance_valid(canvas):
+		canvas.zoom = _reparent_zoom
+		canvas.scroll_offset = _reparent_scroll
+		_restore_reparent_view.call_deferred()
+	if document != null and is_instance_valid(canvas) and _edges_connected_generation != _rebuild_generation:
+		_connect_edges.call_deferred(_rebuild_generation)
+	if is_instance_valid(_debug_layer):
+		_debug_layer.queue_redraw()
+	if not _markers.is_empty():
+		_layout_markers.call_deferred()
+
+func _restore_reparent_view() -> void:
+	if not _has_reparent_view or not is_instance_valid(canvas):
+		return
+	var target_zoom := _reparent_zoom
+	var target_scroll := _reparent_scroll
+	_has_reparent_view = false
+	canvas.zoom = target_zoom
+	canvas.scroll_offset = target_scroll
+	canvas.set_deferred("scroll_offset", target_scroll)
+	if not _markers.is_empty():
+		_layout_markers()
+
+func _hide_popups() -> void:
+	if is_instance_valid(_node_menu): _node_menu.hide()
+	if is_instance_valid(_field_drop_menu): _field_drop_menu.hide()
+	if is_instance_valid(_type):
+		var type_popup := _type.get_popup()
+		if is_instance_valid(type_popup): type_popup.hide()
+	if is_instance_valid(_palette):
+		var palette_popup := _palette.get_popup()
+		if is_instance_valid(palette_popup): palette_popup.hide()
+	if is_instance_valid(canvas) and is_instance_valid(canvas._port_hint):
+		canvas._port_hint.hide()
 
 func _process(delta: float) -> void:
 	# GraphEdit owns node and viewport transforms, so marker annotations follow
@@ -271,6 +538,9 @@ func set_graph(graph: Resource, board: Resource, context: String = "") -> void:
 		_cancel_blackboard_drop()
 	if document != graph:
 		selected_id = ""
+		_open_drawer_on_rebuild = false
+		if is_instance_valid(config_drawer) and config_drawer.is_open():
+			config_drawer.close_drawer(false)
 		if _key != null:
 			_key.text = ""
 			_value.text = ""
@@ -362,6 +632,8 @@ func _rebuild() -> void:
 	for node in document.nodes:
 		for target in node.get("inputs", {}).values():
 			linked_sources[String(target)] = true
+	var prev_suppress := _suppress_selection_events
+	_suppress_selection_events = true
 	for index in range(document.nodes.size()):
 		var source: Dictionary = document.nodes[index]
 		var node := GraphNode.new()
@@ -402,23 +674,42 @@ func _rebuild() -> void:
 			label.text = "%s     %s" % [PORT_LABELS.get(row.left, row.left), PORT_LABELS.get(row.right, row.right)]
 			label.custom_minimum_size.x = 140
 			label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			label.add_theme_font_size_override("font_size", 12)
+			label.add_theme_color_override("font_color", WorkspaceTheme.TEXT_SECONDARY)
 			node.add_child(label)
-			var color := Color("69cee8") if row.data else Color("f4c36e")
 			var left_type := 0
 			var right_type := 0
+			var left_color := WorkspaceTheme.PIN_EXEC
+			var right_color := WorkspaceTheme.PIN_EXEC
+			var left_icon: Texture2D = IconLibrary.texture(&"pin_exec_hollow", 12)
+			var right_icon: Texture2D = IconLibrary.texture(&"pin_exec_hollow", 12)
 			if row.data:
+				left_icon = IconLibrary.texture(&"pin_data_hollow", 12)
+				right_icon = IconLibrary.texture(&"pin_data_hollow", 12)
 				if not row.left.is_empty():
 					var input_type: int = input_types.get(row.left, TYPE_NIL)
 					left_type = input_type if input_type in Types.SUPPORTED else -1
+					left_color = WorkspaceTheme.pin_color(input_type)
+				else:
+					left_color = WorkspaceTheme.PIN_UNRESOLVED
 				if not row.right.is_empty():
 					var output_type: int = output_types.get(row.right, TYPE_NIL)
 					if output_type in Types.SUPPORTED:
 						right_type = output_type
+						right_color = WorkspaceTheme.pin_color(output_type)
 					elif linked_sources.has(String(source.id)):
 						right_type = UNRESOLVED_LINKED_SLOT_TYPE
+						right_color = WorkspaceTheme.PIN_UNRESOLVED
 					else:
 						right_type = -1
-			node.set_slot(i, not row.left.is_empty(), left_type, color, not row.right.is_empty(), right_type, color)
+						right_color = WorkspaceTheme.PIN_UNRESOLVED
+				else:
+					right_color = WorkspaceTheme.PIN_UNRESOLVED
+			node.set_slot(i, not row.left.is_empty(), left_type, left_color, not row.right.is_empty(), right_type, right_color)
+			if not row.left.is_empty():
+				node.set_slot_custom_icon_left(i, left_icon)
+			if not row.right.is_empty():
+				node.set_slot_custom_icon_right(i, right_icon)
 		for key in input_keys:
 			canvas.set_port_tooltip(node.name, inputs.find(key), false, _port_tooltip(input_types.get(key, TYPE_NIL)))
 		if pure:
@@ -427,8 +718,10 @@ func _rebuild() -> void:
 		preload("res://addons/projectx_fsm/editor/node_style.gd").apply(node, "event" if source.type == "entry" else "control" if source.type == "branch" else "data" if pure else "business")
 		_ports[node.name] = {"id": String(source.id), "inputs": inputs, "outputs": outputs,
 			"input_types": input_types, "output_types": output_types}
-		node.node_selected.connect(_select.bind(String(source.id)))
+		node.node_selected.connect(_on_graph_node_selected.bind(String(source.id)))
+		node.node_deselected.connect(_on_graph_node_deselected.bind(String(source.id)))
 		node.dragged.connect(func(_from: Vector2, to: Vector2) -> void: _move(String(source.id), to))
+	_suppress_selection_events = prev_suppress
 	# GraphEdit cannot draw a connection while its GraphNodes are hidden: their
 	# port caches are empty, and the deferred connection draw reads the source
 	# ports. Defer the hand-off until the canvas is visible so every connected
@@ -440,14 +733,26 @@ func _rebuild() -> void:
 		canvas.move_child(_debug_layer, canvas.get_child_count() - 1)
 		_debug_layer.queue_redraw()
 	_rebuild_markers()
-	_status.text = "右键空白处创建节点；Delete 删除所选节点。Ctrl+S 保存，Ctrl+Shift+K 校验。"
-	if not selected_id.is_empty() and not _node(selected_id).is_empty(): _select(selected_id)
+	_status.text = "单击节点配置；右键空白处创建节点；Delete 删除所选节点。Ctrl+S 保存，Ctrl+Shift+K 校验。"
+	_status.remove_theme_color_override("font_color")
+	if not selected_id.is_empty() and not _node(selected_id).is_empty():
+		var keep_open: bool = _open_drawer_on_rebuild or (is_instance_valid(config_drawer) and config_drawer.is_open() and config_drawer.get_content() == _node_form)
+		_open_drawer_on_rebuild = false
+		_select(selected_id, keep_open)
+	else:
+		_open_drawer_on_rebuild = false
+		if not selected_id.is_empty():
+			selected_id = ""
+			if is_instance_valid(config_drawer) and config_drawer.is_open() and config_drawer.get_content() == _node_form:
+				config_drawer.close_drawer(false)
 
 func _connect_edges(generation: int) -> void:
 	if generation != _rebuild_generation or not is_inside_tree() or not is_instance_valid(canvas): return
 	while not canvas.is_visible_in_tree():
 		await get_tree().process_frame
 		if generation != _rebuild_generation or not is_inside_tree() or not is_instance_valid(canvas): return
+	var exec_filled := IconLibrary.texture(&"pin_exec", 12)
+	var data_filled := IconLibrary.texture(&"pin_data", 12)
 	for node_name in _ports:
 		var ports: Dictionary = _ports[node_name]
 		var source := _node(ports.id)
@@ -461,6 +766,9 @@ func _connect_edges(generation: int) -> void:
 			var from_port: int = ports.outputs.find(port)
 			if from_port < 0 or from_port >= from_node.get_output_port_count() or to_node.get_input_port_count() < 1: continue
 			canvas.connect_node(node_name, from_port, target_name, 0)
+			if exec_filled != null:
+				from_node.set_slot_custom_icon_right(from_node.get_output_port_slot(from_port), exec_filled)
+				to_node.set_slot_custom_icon_left(to_node.get_input_port_slot(0), exec_filled)
 		for port in source.get("inputs", {}):
 			var from_name := _visual_name(String(source.inputs[port]))
 			if from_name == &"" or not ports.inputs.has(port): continue
@@ -474,6 +782,10 @@ func _connect_edges(generation: int) -> void:
 			if data_from < 0 or data_to < 0: continue
 			if data_from >= source_node.get_output_port_count() or data_to >= target_node.get_input_port_count(): continue
 			canvas.connect_node(from_name, data_from, node_name, data_to)
+			if data_filled != null:
+				source_node.set_slot_custom_icon_right(source_node.get_output_port_slot(data_from), data_filled)
+				target_node.set_slot_custom_icon_left(target_node.get_input_port_slot(data_to), data_filled)
+	_edges_connected_generation = generation
 
 func _clear_markers() -> void:
 	_markers.clear()
@@ -504,16 +816,8 @@ func _rebuild_markers() -> void:
 			label.text = Types.conversion_label(from_type, to_type)
 			label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			label.add_theme_font_size_override("font_size", 11)
-			label.add_theme_color_override("font_color", Color("f4d79e"))
-			var style := StyleBoxFlat.new()
-			style.bg_color = Color(0.06, 0.07, 0.09, 0.92)
-			style.border_color = Color("e8b96a")
-			style.set_border_width_all(1)
-			style.set_corner_radius_all(4)
-			style.content_margin_left = 6
-			style.content_margin_right = 6
-			style.content_margin_top = 1
-			style.content_margin_bottom = 1
+			label.add_theme_color_override("font_color", WorkspaceTheme.WARNING.lightened(0.15))
+			var style := WorkspaceTheme.surface(Color(WorkspaceTheme.SURFACE.r, WorkspaceTheme.SURFACE.g, WorkspaceTheme.SURFACE.b, 0.96), WorkspaceTheme.WARNING, WorkspaceTheme.RADIUS_SM, Vector2(6, 1))
 			label.add_theme_stylebox_override("normal", style)
 			_marker_layer.add_child(label)
 			label.reset_size()
@@ -563,16 +867,271 @@ func _visual_name(id: String) -> StringName:
 		if _ports[key].id == id: return key
 	return &""
 
-func _select(id: String) -> void:
-	selected_id = id
+func _selected_node_ids() -> Array[String]:
+	var result: Array[String] = []
+	if not is_instance_valid(canvas): return result
+	for child in canvas.get_children():
+		if child is GraphNode and child.selected and _ports.has(child.name):
+			result.append(String(_ports[child.name].id))
+	return result
+
+func _deselect_all_nodes() -> void:
+	if not is_instance_valid(canvas): return
+	var prev_suppress := _suppress_selection_events
+	_suppress_selection_events = true
+	for child in canvas.get_children():
+		if child is GraphNode and child.selected:
+			child.selected = false
+	_suppress_selection_events = prev_suppress
+
+func _on_graph_node_selected(id: String) -> void:
+	if _suppress_selection_events: return
+	var selected := _selected_node_ids()
+	if selected.size() > 1:
+		selected_id = ""
+		if is_instance_valid(config_drawer) and config_drawer.is_open():
+			config_drawer.close_drawer(false)
+		return
+	_select(id, true)
+
+func _on_graph_node_deselected(_id: String) -> void:
+	if _suppress_selection_events: return
+	var selected := _selected_node_ids()
+	if selected.is_empty():
+		selected_id = ""
+		if is_instance_valid(config_drawer) and config_drawer.is_open() and config_drawer.get_content() == _node_form:
+			config_drawer.close_drawer(false)
+	elif selected.size() == 1:
+		_select(selected[0], true)
+
+func _point_hits_node_or_menu(point: Vector2) -> bool:
+	if not is_instance_valid(canvas): return false
+	if canvas.show_menu:
+		var menu_hbox := canvas.get_menu_hbox()
+		if is_instance_valid(menu_hbox) and menu_hbox.visible:
+			var menu_ctrl: Control = menu_hbox.get_parent() as Control if menu_hbox.get_parent() is PanelContainer else menu_hbox
+			if is_instance_valid(menu_ctrl) and menu_ctrl.visible:
+				var menu_rect := Rect2(menu_ctrl.position, menu_ctrl.size)
+				if canvas.is_inside_tree() and menu_ctrl.is_inside_tree():
+					var g_pos := menu_ctrl.get_global_rect().position - canvas.get_global_rect().position
+					menu_rect = Rect2(g_pos, menu_ctrl.get_global_rect().size)
+				if menu_rect.has_point(point):
+					return true
+	var pad := float(canvas.get_theme_constant("port_hotzone_outer_extent"))
+	for child in canvas.get_children():
+		if child is GraphNode and child.is_visible_in_tree():
+			var rect := Rect2(child.position, child.size * child.scale).grow_individual(pad, 0.0, pad, 0.0)
+			if rect.has_point(point):
+				return true
+	return false
+
+func _on_canvas_gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		if not _point_hits_node_or_menu(event.position):
+			if is_instance_valid(config_drawer) and config_drawer.is_open():
+				_clear_selection_and_close_drawer()
+
+func clear_node_selection() -> void:
+	selected_id = ""
+	_open_drawer_on_rebuild = false
+	_deselect_all_nodes()
+
+func _on_drawer_closed() -> void:
+	clear_node_selection()
+
+func _on_drawer_content_detached(content: Control) -> void:
+	if content == _node_form and is_instance_valid(_node_form_parking):
+		_node_form.hide()
+		if _node_form.get_parent() != _node_form_parking:
+			if _node_form.get_parent() != null:
+				_node_form.get_parent().remove_child(_node_form)
+			_node_form_parking.add_child(_node_form)
+		if is_instance_valid(config_drawer) and config_drawer.is_open():
+			clear_node_selection()
+
+func _clear_selection_and_close_drawer() -> void:
+	clear_node_selection()
+	if is_instance_valid(config_drawer) and config_drawer.is_open():
+		config_drawer.close_drawer(false)
+
+func close_config_drawer() -> void:
+	_clear_selection_and_close_drawer()
+
+func handle_escape() -> bool:
+	if is_instance_valid(_node_menu) and _node_menu.visible:
+		return false
+	if is_instance_valid(_field_drop_menu) and _field_drop_menu.visible:
+		return false
+	if is_instance_valid(config_drawer):
+		return config_drawer.handle_escape()
+	return false
+
+func _unhandled_key_input(event: InputEvent) -> void:
+	if not is_visible_in_tree(): return
+	if not event is InputEventKey or not event.pressed or event.echo: return
+	if event.keycode == KEY_ESCAPE and not event.ctrl_pressed and not event.meta_pressed and not event.alt_pressed:
+		if handle_escape():
+			var vp := get_viewport()
+			if vp != null: vp.set_input_as_handled()
+
+func _node_accent(node_type: String) -> Color:
+	if node_type == "entry": return WorkspaceTheme.BP_EVENT
+	if node_type == "branch": return WorkspaceTheme.BP_CONTROL
+	if node_type in Compiler.PURE: return WorkspaceTheme.BP_DATA
+	return WorkspaceTheme.BP_BUSINESS
+
+func _value_placeholder(value_type: int) -> String:
+	match value_type:
+		TYPE_BOOL: return "true 或 false"
+		TYPE_INT: return "整数（如 0）"
+		TYPE_FLOAT: return "小数（如 1.0）"
+		TYPE_STRING: return "文本内容"
+		TYPE_VECTOR2: return "x, y（如 0, 0）"
+		TYPE_VECTOR3: return "x, y, z（如 0, 0, 0）"
+	return "常量值"
+
+func _format_key_hint(node_type: String) -> String:
+	match node_type:
+		"entry":
+			var hint := "保留入口：enter / exit / physics / frame"
+			if document != null and document.events is Dictionary and not document.events.is_empty():
+				var custom := PackedStringArray()
+				for ev in document.events.keys(): custom.append(String(ev))
+				hint += "\n自定义事件：" + ", ".join(custom)
+			return hint
+		"emit":
+			if document != null and document.events is Dictionary and not document.events.is_empty():
+				var custom := PackedStringArray()
+				for ev in document.events.keys(): custom.append(String(ev))
+				return "已声明事件：" + ", ".join(custom)
+			return "请在画布右键「图变量与事件配置」中声明业务事件"
+		"read", "write":
+			if schema == null:
+				return "尚未绑定共享黑板"
+			var names := PackedStringArray()
+			for key in schema.ordered_keys():
+				var field: Variant = schema.fields.get(key)
+				if node_type == "write" and not (field is Dictionary and bool(field.get("writable", true))):
+					continue
+				names.append(String(key))
+			if names.is_empty():
+				return "当前共享黑板没有可写字段" if node_type == "write" else "当前共享黑板尚未定义字段"
+			return ("可写黑板字段：" if node_type == "write" else "可用黑板字段：") + ", ".join(names)
+		"variable", "set_variable":
+			if document != null and document.variables is Dictionary and not document.variables.is_empty():
+				var vars := PackedStringArray()
+				for key in document.variables.keys(): vars.append(String(key))
+				return "图私有变量：" + ", ".join(vars)
+			return "请在画布右键「图变量与事件配置」中声明私有变量"
+		"argument":
+			return "需与可达入口事件的参数签名一致（如 delta / reason）"
+		"call":
+			return "填写宿主注册的业务能力 ID（如 notify）"
+	return ""
+
+func _on_type_selected(index: int) -> void:
+	if _syncing_form or selected_id.is_empty(): return
+	if index < 0 or index >= Types.SUPPORTED.size(): return
+	var node := _node(selected_id)
+	if node.is_empty(): return
+	var node_type := String(node.get("type", ""))
+	var target_type: int = Types.SUPPORTED[index]
+	if node_type == "constant":
+		_value.placeholder_text = _value_placeholder(target_type)
+		if Values.parse_value(_value.text, target_type).is_empty():
+			_value.text = Values.value_text(Values.DEFAULTS[index])
+		_apply_config()
+	elif node_type in ["argument", "add", "less", "equal"]:
+		_apply_config()
+
+func _set_form_error(message: String) -> void:
+	if is_instance_valid(_form_status):
+		_form_status.text = message
+		_form_status.visible = not message.is_empty()
+	if not message.is_empty() and is_instance_valid(_status):
+		_status.text = message
+		_status.add_theme_color_override("font_color", WorkspaceTheme.DANGER)
+
+func _select(id: String, open_drawer: bool = true) -> void:
 	var node := _node(id)
+	if node.is_empty():
+		selected_id = ""
+		if is_instance_valid(config_drawer) and config_drawer.is_open() and config_drawer.get_content() == _node_form:
+			config_drawer.close_drawer(false)
+		return
+	selected_id = id
+	var node_type := String(node.get("type", ""))
 	var config: Dictionary = node.get("config", {})
+	var type_index := maxi(0, Types.SUPPORTED.find(config.get("value_type", typeof(config.get("value", 0)))))
+	var current_type: int = Types.SUPPORTED[type_index]
+
+	_syncing_form = true
 	_key.text = str(config.get("key", config.get("event", config.get("action", ""))))
-	_type.select(maxi(0, Types.SUPPORTED.find(config.get("value_type", typeof(config.get("value", 0))))))
+	_type.select(type_index)
 	_value.text = Values.value_text(config.get("value", 0))
-	_key.editable = node.get("type") in ["entry", "read", "write", "variable", "set_variable", "argument", "call", "emit"]
-	_value.editable = node.get("type") == "constant"
-	_type.disabled = node.get("type") not in ["constant", "argument", "add", "less", "equal"]
+	_key.editable = node_type in ["entry", "read", "write", "variable", "set_variable", "argument", "call", "emit"]
+	_value.editable = node_type == "constant"
+	_type.disabled = node_type not in ["constant", "argument", "add", "less", "equal"]
+	_syncing_form = false
+
+	_set_form_error("")
+	var kind_index := KINDS.find(node_type)
+	var kind_label: String = NAMES[kind_index] if kind_index >= 0 else "未知节点"
+	if is_instance_valid(_node_id_label):
+		_node_id_label.text = "ID: %s" % id
+
+	if is_instance_valid(_key_section):
+		_key_section.visible = _key.editable
+		match node_type:
+			"entry":
+				_key_label.text = "触发事件"
+				_key.placeholder_text = "enter / exit / physics / frame 或自定义事件"
+			"emit":
+				_key_label.text = "发送事件"
+				_key.placeholder_text = "已声明的自定义事件名"
+			"read":
+				_key_label.text = "黑板字段名"
+				_key.placeholder_text = "共享黑板中的字段名"
+			"write":
+				_key_label.text = "黑板字段名（可写）"
+				_key.placeholder_text = "共享黑板中可写的字段名"
+			"variable", "set_variable":
+				_key_label.text = "私有变量名"
+				_key.placeholder_text = "图变量中的字段名"
+			"argument":
+				_key_label.text = "事件参数名"
+				_key.placeholder_text = "入口事件的参数名"
+			"call":
+				_key_label.text = "业务能力标识"
+				_key.placeholder_text = "已注册的业务能力 ID（如 notify）"
+		_key_hint.text = _format_key_hint(node_type)
+		_key_hint.visible = not _key_hint.text.is_empty()
+
+	if is_instance_valid(_type_section):
+		_type_section.visible = not _type.disabled
+		match node_type:
+			"constant": _type_label.text = "常量类型"
+			"argument": _type_label.text = "参数类型"
+			"add": _type_label.text = "运算类型"
+			"less", "equal": _type_label.text = "比较类型"
+		_type_hint.text = "仅支持整数 (int) 或小数 (float)" if node_type in ["add", "less"] else ""
+		_type_hint.visible = not _type_hint.text.is_empty()
+
+	if is_instance_valid(_value_section):
+		_value_section.visible = _value.editable
+		_value.placeholder_text = _value_placeholder(current_type)
+
+	if is_instance_valid(_branch_hint):
+		_branch_hint.visible = (node_type == "branch")
+
+	if is_instance_valid(_apply_button):
+		_apply_button.visible = _key.editable or _value.editable or not _type.disabled
+
+	if open_drawer and is_instance_valid(config_drawer):
+		var summary := str(config.get("key", config.get("event", config.get("action", config.get("value", "")))))
+		var drawer_title := kind_label + (" · " + summary if not summary.is_empty() else "")
+		var drawer_subtitle := "节点类型：%s" % node_type
+		config_drawer.open_content(drawer_title, drawer_subtitle, _node_form, _node_accent(node_type), false)
 
 func _commit(nodes: Array, title: String) -> void:
 	edit_requested.emit(document, {"nodes": nodes}, title)
@@ -604,27 +1163,34 @@ func _append_node(kind: String, config: Dictionary, position: Vector2) -> void:
 	var id := "node_" + Resource.generate_scene_unique_id()
 	nodes.append({"id": id, "type": kind, "config": config, "position": position})
 	selected_id = id
+	_open_drawer_on_rebuild = true
 	_commit(nodes, "新增蓝图节点")
 
 func _apply_config() -> void:
-	if selected_id.is_empty(): return
+	if selected_id.is_empty() or document == null: return
 	var nodes: Array = document.nodes.duplicate(true)
+	var changed := false
 	for node in nodes:
 		if String(node.id) != selected_id: continue
-		var config: Dictionary = node.get("config", {}).duplicate(true)
+		var original_config: Dictionary = node.get("config", {})
+		var config: Dictionary = original_config.duplicate(true)
 		var type: int = Types.SUPPORTED[_type.selected]
 		match String(node.type):
 			"constant":
 				var value := Values.parse_value(_value.text, type)
 				if value.is_empty():
-					_status.text = "常量值与类型不匹配"
+					_set_form_error("常量值与类型不匹配")
 					return
 				config.value = value.value
 			"entry", "emit": config.event = _key.text.strip_edges()
 			"read", "write", "variable", "set_variable", "argument": config.key = _key.text.strip_edges()
 			"call": config.action = _key.text.strip_edges()
 		if node.type in ["argument", "add", "less", "equal"]: config.value_type = type
-		node.config = config
+		if config != original_config:
+			node.config = config
+			changed = true
+	_set_form_error("")
+	if not changed: return
 	_commit(nodes, "编辑蓝图节点配置")
 
 func _connect(from: StringName, from_port: int, to: StringName, to_port: int) -> void:
@@ -639,9 +1205,11 @@ func _connect(from: StringName, from_port: int, to: StringName, to_port: int) ->
 		var target_type: int = b.input_types.get(input, TYPE_NIL)
 		if source_type == TYPE_NIL or target_type == TYPE_NIL:
 			_status.text = "无法连接：%s → %s 的类型未解析" % [a.id, b.id]
+			_status.add_theme_color_override("font_color", WorkspaceTheme.DANGER)
 			return
 		if not Types.can_convert(source_type, target_type):
 			_status.text = "不兼容的数据类型：%s" % Types.conversion_label(source_type, target_type)
+			_status.add_theme_color_override("font_color", WorkspaceTheme.DANGER)
 			return
 	var nodes: Array = document.nodes.duplicate(true)
 	for node in nodes:
@@ -667,6 +1235,9 @@ func delete_selected() -> void:
 	var selected: Array[StringName] = []
 	for child in canvas.get_children():
 		if child is GraphNode and child.selected: selected.append(child.name)
+	if selected.is_empty() and not selected_id.is_empty():
+		var visual := _visual_name(selected_id)
+		if visual != &"": selected.append(visual)
 	_delete_nodes(selected)
 
 func _delete_nodes(names: Array[StringName]) -> void:
@@ -682,6 +1253,9 @@ func _delete_nodes(names: Array[StringName]) -> void:
 				if String(links[key]) in ids: links.erase(key)
 		nodes.append(node)
 	selected_id = ""
+	_open_drawer_on_rebuild = false
+	if is_instance_valid(config_drawer) and config_drawer.is_open():
+		config_drawer.close_drawer(false)
 	_commit(nodes, "删除蓝图节点及连线")
 
 func validate_graph() -> PackedStringArray:
@@ -689,18 +1263,28 @@ func validate_graph() -> PackedStringArray:
 	registry.register_action(&"notify", {"message": TYPE_STRING}, func(_a: Dictionary, _b: Dictionary) -> bool: return true)
 	var compiler := Compiler.new()
 	compiler.compile(document, schema.fields if schema != null else {}, registry.snapshot())
-	_status.text = "蓝图校验通过" if compiler.errors.is_empty() else "\n".join(compiler.errors)
+	var ok := compiler.errors.is_empty()
+	_status.text = "蓝图校验通过" if ok else "\n".join(compiler.errors)
+	_status.add_theme_color_override("font_color", WorkspaceTheme.SUCCESS if ok else WorkspaceTheme.DANGER)
 	return compiler.errors
 
 func _popup_nodes(position: Vector2) -> void:
 	_menu_position = position
+	_menu_target_id = ""
 	_node_menu.clear()
 	var over_node := false
+	var prev_suppress := _suppress_selection_events
+	_suppress_selection_events = true
 	for child in canvas.get_children():
 		if child is GraphNode and Rect2(child.position, child.size * child.scale).has_point(position):
 			child.selected = true
+			if _ports.has(child.name):
+				_menu_target_id = String(_ports[child.name].id)
 			over_node = true
-	if over_node: _node_menu.add_item("删除所选节点", 100)
+	_suppress_selection_events = prev_suppress
+	if over_node:
+		_node_menu.add_item("配置节点", 102)
+		_node_menu.add_item("删除所选节点", 100)
 	else:
 		for i in range(NAMES.size()): _node_menu.add_item(NAMES[i], i)
 	_node_menu.add_separator()
@@ -825,17 +1409,86 @@ func _draw_rounded_border(layer: Control, rect: Rect2, radius: float, color: Col
 		layer.draw_polyline(pts, color, width, true)
 
 
+func _on_connection_drag_started(from_node: StringName, from_port: int, is_output: bool) -> void:
+	if not is_instance_valid(canvas):
+		return
+	var gn := canvas.get_node_or_null(NodePath(String(from_node))) as GraphNode
+	if gn == null:
+		return
+	var from_type := gn.get_output_port_type(from_port) if is_output else gn.get_input_port_type(from_port)
+	_drag_info = {
+		"from_node": from_node,
+		"from_port": from_port,
+		"is_output": is_output,
+		"from_type": from_type,
+	}
+	if is_instance_valid(_debug_layer):
+		_debug_layer.queue_redraw()
+
+
+func _on_connection_drag_ended() -> void:
+	if _drag_info.is_empty():
+		return
+	_drag_info.clear()
+	if is_instance_valid(_debug_layer):
+		_debug_layer.queue_redraw()
+
+
+func _draw_overlay_layer(layer: Control) -> void:
+	_draw_runtime_debug(layer)
+	_draw_drag_highlight(layer)
+
+
+func _draw_drag_highlight(layer: Control) -> void:
+	if _drag_info.is_empty() or not is_instance_valid(canvas):
+		return
+	var from_name: StringName = _drag_info.get("from_node", &"")
+	var from_type: int = int(_drag_info.get("from_type", -1))
+	var is_output: bool = bool(_drag_info.get("is_output", true))
+	var s := clampf(canvas.zoom, 0.55, 1.5)
+	var ci := layer.get_canvas_item()
+	var dim_style := StyleBoxFlat.new()
+	dim_style.bg_color = Color(WorkspaceTheme.BG.r, WorkspaceTheme.BG.g, WorkspaceTheme.BG.b, 0.55)
+	dim_style.set_corner_radius_all(roundi(float(WorkspaceTheme.NODE_RADIUS) * s))
+	for child in canvas.get_children():
+		if not (child is GraphNode) or not child.is_visible_in_tree():
+			continue
+		var gn := child as GraphNode
+		if gn.name == from_name:
+			continue
+		var count := gn.get_input_port_count() if is_output else gn.get_output_port_count()
+		var compatible_pts: Array[Vector2] = []
+		for p in range(count):
+			var to_type := gn.get_input_port_type(p) if is_output else gn.get_output_port_type(p)
+			var compat := false
+			if from_type >= 0 and to_type >= 0 and from_type != UNRESOLVED_LINKED_SLOT_TYPE and to_type != UNRESOLVED_LINKED_SLOT_TYPE:
+				if from_type == to_type:
+					compat = true
+				elif from_type in Types.SUPPORTED and to_type in Types.SUPPORTED:
+					compat = canvas.is_valid_connection_type(from_type, to_type) if is_output else canvas.is_valid_connection_type(to_type, from_type)
+			if compat:
+				var port_pos := gn.get_input_port_position(p) if is_output else gn.get_output_port_position(p)
+				compatible_pts.append(gn.position + port_pos * gn.scale)
+		if compatible_pts.is_empty():
+			dim_style.draw(ci, Rect2(gn.position, gn.size * gn.scale))
+		else:
+			for pt in compatible_pts:
+				layer.draw_circle(pt, 10.5 * s, WorkspaceTheme.ACCENT_SOFT)
+				layer.draw_arc(pt, 7.0 * s, 0.0, TAU, 24, WorkspaceTheme.ACCENT, 1.8 * s, true)
+
+
 func _draw_runtime_debug(layer: Control) -> void:
 	if _debug_trace.is_empty() or not is_instance_valid(canvas):
 		return
 	var font := get_theme_default_font()
 	if font == null: font = ThemeDB.fallback_font
+	var mono := WorkspaceTheme.mono_font()
 	var s := clampf(canvas.zoom, 0.55, 1.5)
 	var latest_seq := int(_debug_trace.get("exec_seq", -1))
 	var last_node_id := String(_debug_trace.get("last_node_id", ""))
 	var ci := layer.get_canvas_item()
 
-	# 1. Execution flow wires (golden-orange animated stream following execution order)
+	# 1. Execution flow wires (debug green animated stream following execution order)
 	var flow_edges: Dictionary = _debug_trace.get("flow_edges", {})
 	for edge_key in flow_edges:
 		var edge: Dictionary = flow_edges[edge_key]
@@ -856,9 +1509,9 @@ func _draw_runtime_debug(layer: Control) -> void:
 		var hot := _trace_recency(int(edge.get("time_msec", 0)))
 		var is_latest := int(edge.get("seq", -2)) == latest_seq
 		var intensity := lerpf(0.55 if is_latest else 0.25, 1.0, hot)
-		var wire_col := Color("ffbe4f")
+		var wire_col := WorkspaceTheme.SUCCESS
 		wire_col.a = intensity
-		var glow_col := Color(1.0, 0.72, 0.28, 0.34 * intensity)
+		var glow_col := Color(WorkspaceTheme.SUCCESS.r, WorkspaceTheme.SUCCESS.g, WorkspaceTheme.SUCCESS.b, 0.30 * intensity)
 		layer.draw_polyline(pts, glow_col, 7.6 * s, true)
 		layer.draw_polyline(pts, wire_col, 3.0 * s, true)
 		var order_offset := float(int(edge.get("order", 0))) * 0.20
@@ -866,8 +1519,8 @@ func _draw_runtime_debug(layer: Control) -> void:
 		for p in range(pulse_count):
 			var t := fposmod(_debug_anim_time * 1.15 - order_offset + float(p) / float(pulse_count), 1.0)
 			var pt := _sample_curve(pts, t)
-			layer.draw_circle(pt, 5.8 * s, Color(1.0, 0.80, 0.36, 0.35 * intensity))
-			layer.draw_circle(pt, 3.0 * s, Color(1.0, 0.94, 0.76, intensity))
+			layer.draw_circle(pt, 5.8 * s, Color(WorkspaceTheme.SUCCESS.r, WorkspaceTheme.SUCCESS.g, WorkspaceTheme.SUCCESS.b, 0.35 * intensity))
+			layer.draw_circle(pt, 3.0 * s, Color(0.851, 1.0, 0.914, intensity))
 
 	# 2. Data wires + live transferred values displayed directly on the wire
 	var data_edges: Dictionary = _debug_trace.get("data_edges", {})
@@ -891,14 +1544,14 @@ func _draw_runtime_debug(layer: Control) -> void:
 		var hot := _trace_recency(int(edge.get("time_msec", 0)))
 		var is_latest := int(edge.get("seq", -2)) == latest_seq
 		var intensity := lerpf(0.50 if is_latest else 0.28, 1.0, hot)
-		var data_col := Color("54e0ff")
+		var data_col := WorkspaceTheme.ACCENT_GLOW
 		data_col.a = intensity
-		layer.draw_polyline(pts, Color(0.32, 0.88, 1.0, 0.26 * intensity), 6.2 * s, true)
+		layer.draw_polyline(pts, Color(WorkspaceTheme.ACCENT_GLOW.r, WorkspaceTheme.ACCENT_GLOW.g, WorkspaceTheme.ACCENT_GLOW.b, 0.26 * intensity), 6.2 * s, true)
 		layer.draw_polyline(pts, data_col, 2.4 * s, true)
 		var dt := fposmod(_debug_anim_time * 1.05 - float(int(edge.get("order", 0))) * 0.16, 1.0)
 		var dpt := _sample_curve(pts, dt)
-		layer.draw_circle(dpt, 4.4 * s, Color(0.32, 0.88, 1.0, 0.30 * intensity))
-		layer.draw_circle(dpt, 2.3 * s, Color(0.84, 0.98, 1.0, intensity))
+		layer.draw_circle(dpt, 4.4 * s, Color(WorkspaceTheme.ACCENT_GLOW.r, WorkspaceTheme.ACCENT_GLOW.g, WorkspaceTheme.ACCENT_GLOW.b, 0.30 * intensity))
+		layer.draw_circle(dpt, 2.3 * s, Color(WorkspaceTheme.ACCENT_GLOW.lightened(0.5), intensity))
 		var val_text := String(edge.get("value", ""))
 		if not val_text.is_empty():
 			var mid := _sample_curve(pts, 0.5)
@@ -922,9 +1575,9 @@ func _draw_runtime_debug(layer: Control) -> void:
 		var hot := _trace_recency(int(info.get("time_msec", 0)))
 		var is_latest := int(info.get("seq", -2)) == latest_seq
 		var intensity := 1.0 if (is_current or has_error) else lerpf(0.45 if is_latest else 0.20, 1.0, hot)
-		var accent := Color("ff6b6b") if has_error else (Color("3ef0a8") if is_current else (Color("54e0ff") if is_data_node else Color("ffbe4f")))
+		var accent := WorkspaceTheme.DANGER if has_error else (WorkspaceTheme.SUCCESS if is_current else (WorkspaceTheme.ACCENT_GLOW if is_data_node else WorkspaceTheme.SUCCESS))
 		accent.a = intensity
-		var radius := 12.0 * s
+		var radius := float(WorkspaceTheme.NODE_RADIUS) * s
 		if is_current or has_error or hot > 0.15:
 			var glow_box := StyleBoxFlat.new()
 			var glow_alpha := lerpf(0.10, 0.24, pulse) if is_current else (0.14 * intensity)
@@ -940,30 +1593,34 @@ func _draw_runtime_debug(layer: Control) -> void:
 			var tag_size := Vector2(tag_ts.x + pad.x * 2.0, maxf(tag_ts.y, font.get_height(tag_font_sz)) + pad.y * 2.0)
 			var tag_rect := Rect2(Vector2(rect.end.x - tag_size.x - 4.0 * s, rect.position.y - tag_size.y * 0.65), tag_size)
 			var tag_box := StyleBoxFlat.new()
-			tag_box.bg_color = Color(0.22, 0.08, 0.09, 0.96) if has_error else Color(0.08, 0.15, 0.14, 0.96)
+			tag_box.bg_color = WorkspaceTheme.SURFACE
 			tag_box.border_color = accent
 			tag_box.set_border_width_all(1)
-			tag_box.set_corner_radius_all(maxi(4, roundi(6.0 * s)))
+			tag_box.set_corner_radius_all(clampi(roundi(4.0 * s), 3, 6))
 			tag_box.draw(ci, tag_rect)
 			layer.draw_string(font, Vector2(tag_rect.position.x + pad.x, tag_rect.position.y + (tag_size.y - font.get_height(tag_font_sz)) * 0.5 + font.get_ascent(tag_font_sz)), tag_text, HORIZONTAL_ALIGNMENT_LEFT, -1, tag_font_sz, accent.lightened(0.25))
 
 	# 4. Draw transferred value pills on top of wires & nodes so values are always legible
-	var val_font_sz := maxi(9, roundi(11.5 * s))
+	var val_font_sz := maxi(9, roundi(11.0 * s))
 	for pill in value_pills:
 		var text: String = pill.text
 		var intensity: float = pill.intensity
-		var ts := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, val_font_sz)
+		var ts := mono.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, val_font_sz)
 		var pad := Vector2(7.0 * s, 2.5 * s)
-		var box_size := Vector2(ts.x + pad.x * 2.0, maxf(ts.y, font.get_height(val_font_sz)) + pad.y * 2.0)
+		var box_size := Vector2(ts.x + pad.x * 2.0, maxf(ts.y, mono.get_height(val_font_sz)) + pad.y * 2.0)
 		var center: Vector2 = pill.pos
 		var rect := Rect2(center - box_size * 0.5, box_size)
+		var casing_style := StyleBoxFlat.new()
+		casing_style.bg_color = WorkspaceTheme.CASING
+		casing_style.set_corner_radius_all(clampi(roundi(4.0 * s), 3, 6) + 1)
+		casing_style.draw(ci, rect.grow(1.0))
 		var style := StyleBoxFlat.new()
-		style.bg_color = Color(0.06, 0.11, 0.15, 0.94 * clampf(intensity + 0.25, 0.65, 1.0))
-		style.border_color = Color(0.33, 0.88, 1.0, clampf(intensity, 0.45, 1.0))
+		style.bg_color = Color(WorkspaceTheme.SURFACE.r, WorkspaceTheme.SURFACE.g, WorkspaceTheme.SURFACE.b, 0.96 * clampf(intensity + 0.25, 0.65, 1.0))
+		style.border_color = Color(WorkspaceTheme.ACCENT_GLOW.r, WorkspaceTheme.ACCENT_GLOW.g, WorkspaceTheme.ACCENT_GLOW.b, clampf(intensity, 0.45, 1.0))
 		style.set_border_width_all(1)
-		style.set_corner_radius_all(maxi(4, roundi(6.0 * s)))
+		style.set_corner_radius_all(clampi(roundi(4.0 * s), 3, 6))
 		style.draw(ci, rect)
-		var text_col := Color("e8fbff")
+		var text_col := WorkspaceTheme.TEXT
 		text_col.a = clampf(intensity + 0.25, 0.75, 1.0)
-		layer.draw_string(font, Vector2(rect.position.x + pad.x, rect.position.y + (box_size.y - font.get_height(val_font_sz)) * 0.5 + font.get_ascent(val_font_sz)), text, HORIZONTAL_ALIGNMENT_LEFT, -1, val_font_sz, text_col)
+		layer.draw_string(mono, Vector2(rect.position.x + pad.x, rect.position.y + (box_size.y - mono.get_height(val_font_sz)) * 0.5 + mono.get_ascent(val_font_sz)), text, HORIZONTAL_ALIGNMENT_LEFT, -1, val_font_sz, text_col)
 
