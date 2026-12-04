@@ -47,7 +47,7 @@ FSM 与蓝图标签共用工作区右侧的黑板面板，编辑同一份共享 
 | --- | --- |
 | graph_definition.gd | 图 ID、格式版本、变量、事件声明与节点数组 |
 | blackboard_schema.gd 和 blackboard.gd | 字段类型、默认值、写权限及 FSM 参数投影 |
-| registry.gd | 程序注册的业务节点输入签名与 Callable |
+| registry.gd | 程序注册的业务节点输入签名、可选入参默认值、内置动作定义与 Callable |
 | compiler.gd | 端口和类型检查、索引解析、拓扑检查及各指令的数据求值计划 |
 | instance.gd | 实例变量、入口执行、指令预算和业务调用 |
 | host.gd | 对象和动作实例、会话代次、事件分发、生命周期及错误上报 |
@@ -57,7 +57,7 @@ FSM 与蓝图标签共用工作区右侧的黑板面板，编辑同一份共享 
 
 运行快照使用 EngineDebugger / EditorDebuggerPlugin，仅在有活动调试器的 debug 构建中发送（默认每 0.05 秒一次，上限 64 个角色、每角色 256 字段），支持共享黑板值、蓝图私有变量、蓝图当前执行节点与跟随流连线高亮、数据连线实时传值显示，以及独立的「实体运行监控」窗口（属性、Tag、系统状态、Buff 与 FSM 历史）；非调试构建零追踪开销。节点断点、单步暂停与热更新仍未实现。
 
-`PXEntityController` 从对象配置读取唯一的黑板和对象图，自动收集 FSM 全部动作区间图并编译；同标识但不同内容的图会报错。配置资源只保存定义，Runner、Context、黑板、图实例和事件队列由每个对象独立持有。使用 `register_action` 注册受控业务处理器，`register_feedback` 声明专用组件的只读反馈契约；`bind_capability` 或场景内 `capability_paths` 将能力注入当前对象。移动、战斗与交互组件提供实际业务能力，配置选择已有能力组合。
+`PXEntityController` 从对象配置读取唯一的黑板和对象图，自动收集 FSM 全部动作区间图并编译；同标识但不同内容的图会报错。配置资源只保存定义，Runner、Context、黑板、图实例和事件队列由每个对象独立持有。使用 `register_action(id, inputs, handler, optional_defaults = {})` 注册受控业务处理器，`register_feedback` 声明专用组件的只读反馈契约；`bind_capability` 或场景内 `capability_paths` 将能力注入当前对象。当存在可用的 `PXSkeletonAnimationAdapter` 且尚未覆盖注册时，`PXEntityController` 会自动注册内置的 `&"play_animation"` 业务动作。移动、战斗与交互组件提供实际业务能力，配置选择已有能力组合。
 
 场景中可直接添加 Controller 节点并设置 `entity_profile`，默认自动启动和更新行为运行层；模型、碰撞体、移动、战斗与输入组件由使用方提供。手动装配时关闭 `autostart`，在初始化前注册业务节点、反馈字段并绑定能力，再调用 `initialize` 和 `start(feedback)`。关闭 `automatic_physics` 后每物理轮调用一次 `step(delta, feedback, events)`；手动调用 `frame(delta)` 时关闭 `automatic_frame`。`send_event` 投递 FSM 事件，`send_blueprint_event` 投递对象内蓝图业务事件。停止与释放节点会清理动作及对象图实例。
 
@@ -97,8 +97,23 @@ schema 的只读字段由宿主调用 `write(key, value, true)` 或 `import_feed
 | less 和 equal | value_type | a、b | 无 |
 | write 和 set_variable | key | value | out |
 | branch | 无 | condition 为 bool | true、false |
-| call | action 为注册节点 ID | 注册签名中的各端口 | success、failure |
+| call | action 为注册节点 ID | 注册签名中的必填与可选端口（可选端口未连线时使用默认值） | success、failure |
 | emit | event 为已声明业务事件 | 事件签名中的各端口 | out |
+
+### 可选入参默认值与内置 `play_animation` 动作
+
+`PXBlueprintRegistry.register_action(id, inputs, handler, optional_defaults = {})` 支持为 `"call"` 动作声明可选入参默认值（每个默认值键必须存在于 `inputs` 且类型严格匹配）。编译期允许省略已在 `optional_defaults` 中声明的端口（必填端口仍强制连线，未声明端口报错）；运行期 `PXBlueprintInstance` 先以默认值初始化参数字典，再用已连线端口的求值结果覆盖后调用 `handler`。编辑器内置动作清单统一由 `PXBlueprintRegistry.register_builtin_editor_actions(registry)` 注册，图形编辑器会为可选端口标注 `(可选)` 并提示默认值。
+
+系统内置 `play_animation` 动作（由 `PXEntityController` 绑定至 `PXSkeletonAnimationAdapter.play_animation`），用于让蓝图直接播放角色动画并默认复用集中式动画融合表：
+
+- **必填入参**：
+  - `animation_name: String`：目标动画名（对应角色 `AnimationPlayer` 动画库中的键）。
+- **可选入参**（不连线即采用默认值）：
+  - `looping: bool = false`：是否循环播放。
+  - `speed: float = 1.0`：播放倍速。
+  - `blend_seconds: float = -1.0`：显式覆盖融合时长；`< 0.0` 表示不覆盖，自动走集中式 `PXAnimationBlendConfig` 融合表解析。
+  - `blend_curve: int = -1`：显式覆盖融合曲线（`0=LINEAR`、`1=SMOOTH`、`2=EASE_IN`、`3=EASE_OUT`）；`< 0` 表示不覆盖，自动走融合表解析。
+- **与 FSM 的播放权交接**：调用 `play_animation` 进入直播播放期间，`PXFsmRunner` 暂不以当前 FSM 状态覆写骨架采样；若中途满足 FSM 跳转条件则自动按融合表平滑切换至新状态；非循环动画播完瞬间会立即评估 FSM 跳转条件（含动作完成条件），命中则平滑融合进入下一状态，无匹配时停留在末帧保持，直至下次 FSM 切换或再次调用 `play_animation`。
 
 less 只比较 int/float；equal 要求两侧类型一致。每个执行节点开始一个新的只读求值周期，同一周期内共享数据依赖只求值一次；下一个执行节点重新读取黑板和私有变量。业务节点只按执行线调用，没有可供数据线读取的副作用输出；后续增加输出时再补控制流支配校验。
 

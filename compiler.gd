@@ -50,10 +50,21 @@ func compile(graph: Resource, fields: Dictionary, actions: Dictionary = {}) -> D
 		node["pure"] = node.type in PURE
 		node["value_type"] = _output_type(node, fields, graph.variables)
 		var ports := _input_types(node, fields, graph.variables, actions, events)
-		if node.inputs.size() != ports.size(): _error(node, "Input port count mismatch")
+		if node.type == "call" and actions.has(node.config.get("action")):
+			var raw_defaults: Variant = actions[node.config.action].get("defaults", {})
+			var defaults: Dictionary = raw_defaults if raw_defaults is Dictionary else {}
+			node["defaults"] = defaults.duplicate(true)
+			for port in ports:
+				if not node.inputs.has(port) and not defaults.has(port):
+					_error(node, "Missing required input port: %s" % String(port))
+		elif node.inputs.size() != ports.size():
+			_error(node, "Input port count mismatch")
 		for port in node.inputs:
 			var reference: Variant = node.inputs[port]
-			if not ports.has(port) or not Types.identifier(reference) or not ids.has(reference):
+			if not ports.has(port):
+				_error(node, "Unknown input port: %s" % String(port))
+				continue
+			if not Types.identifier(reference) or not ids.has(reference):
 				_error(node, "Unknown input port or data source")
 				continue
 			node.inputs[port] = ids[reference]
@@ -131,6 +142,13 @@ func resolve_output_type(node: Dictionary, fields: Dictionary, variables: Dictio
 func resolve_input_types(node: Dictionary, fields: Dictionary, variables: Dictionary,
 		actions: Dictionary = {}, events: Dictionary = {}) -> Dictionary:
 	return _input_types(node, fields, variables, actions, events)
+
+func resolve_input_defaults(node: Dictionary, actions: Dictionary = {}) -> Dictionary:
+	if String(node.get("type", "")) != "call": return {}
+	var action_name: Variant = node.get("config", {}).get("action")
+	if not actions.has(action_name): return {}
+	var raw_defaults: Variant = actions[action_name].get("defaults", {})
+	return raw_defaults.duplicate(true) if raw_defaults is Dictionary else {}
 
 func _output_type(node: Dictionary, fields: Dictionary, variables: Dictionary) -> int:
 	# Raw editor nodes are not required to carry containers that compiling fills in.

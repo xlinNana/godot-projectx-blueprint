@@ -10,7 +10,37 @@ const IconLibrary = preload("res://addons/projectx_fsm/editor/icon_library.gd")
 const ConfigDrawer = preload("res://addons/projectx_fsm/editor/config_drawer.gd")
 const KINDS = ["entry", "constant", "read", "write", "variable", "set_variable", "argument", "add", "less", "equal", "branch", "call", "emit"]
 const NAMES = ["事件入口", "常量", "读取黑板", "写入黑板", "读取私有变量", "写入私有变量", "事件参数", "加法", "小于", "相等", "条件分支", "业务调用", "发送事件"]
-const PORT_LABELS = {"@in": "执行", "out": "继续", "value": "数值", "condition": "条件", "true": "为真", "false": "为假", "success": "成功", "failure": "失败", "message": "内容", "a": "A", "b": "B"}
+const PORT_LABELS = {
+	"@in": "执行",
+	"out": "继续",
+	"value": "数值",
+	"condition": "条件",
+	"true": "为真",
+	"false": "为假",
+	"success": "成功",
+	"failure": "失败",
+	"message": "内容",
+	"animation_name": "动画名",
+	"looping": "循环",
+	"speed": "倍速",
+	"blend_seconds": "覆盖融合时长",
+	"blend_curve": "覆盖融合曲线",
+	"a": "A",
+	"b": "B",
+}
+const ACTION_LABELS := {
+	"notify": "业务通知",
+	"play_animation": "播放动画",
+}
+const ACTION_PORT_HINTS := {
+	"play_animation": {
+		"animation_name": "必填，角色 AnimationPlayer 中的动画名",
+		"looping": "可选，不连线默认 false（不循环）",
+		"speed": "可选，不连线默认 1.0 倍速",
+		"blend_seconds": "可选，留空不连线（或 < 0）默认走集中式动画融合表",
+		"blend_curve": "可选，留空不连线（或 < 0）默认走集中式动画融合表（0线性/1平滑/2缓入/3缓出）",
+	},
+}
 const UNRESOLVED_TYPE_TEXT := "类型未解析"
 ## GraphEdit only starts a drag and only emits disconnection_request when the
 ## source output slot type is non-negative. Unresolved outputs normally use -1,
@@ -153,6 +183,7 @@ var _delete_node_button: Button
 var _name: LineEdit
 var _heading: Label
 var _palette: OptionButton
+var _action_preset: OptionButton
 var _key: LineEdit
 var _value: LineEdit
 var _type: OptionButton
@@ -347,6 +378,23 @@ func _build_node_config_form() -> void:
 	_key_label.add_theme_font_size_override("font_size", 12)
 	_key_section.add_child(_key_label)
 
+	_action_preset = OptionButton.new()
+	_action_preset.name = "ActionPresetSelect"
+	_action_preset.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_action_preset.tooltip_text = "快速选择内置业务能力，或在下方手动输入自定义能力 ID"
+	_action_preset.add_item("自定义 / 手动输入")
+	_action_preset.set_item_metadata(0, "")
+	var builtin_specs := Registry.builtin_action_specs()
+	for action_id in builtin_specs:
+		var action_key := String(action_id)
+		var label_text := "%s · %s" % [action_key, String(ACTION_LABELS.get(action_key, action_key))] if ACTION_LABELS.has(action_key) else action_key
+		var item_index := _action_preset.item_count
+		_action_preset.add_item(label_text)
+		_action_preset.set_item_metadata(item_index, action_key)
+	_action_preset.item_selected.connect(_on_action_preset_selected)
+	_action_preset.hide()
+	_key_section.add_child(_action_preset)
+
 	_key = LineEdit.new()
 	_key.name = "NodeKeyInput"
 	_key.placeholder_text = "字段名 / 事件名 / 能力标识"
@@ -493,6 +541,9 @@ func _hide_popups() -> void:
 	if is_instance_valid(_palette):
 		var palette_popup := _palette.get_popup()
 		if is_instance_valid(palette_popup): palette_popup.hide()
+	if is_instance_valid(_action_preset):
+		var action_popup := _action_preset.get_popup()
+		if is_instance_valid(action_popup): action_popup.hide()
 	if is_instance_valid(canvas) and is_instance_valid(canvas._port_hint):
 		canvas._port_hint.hide()
 
@@ -573,7 +624,14 @@ func _input_names(node: Dictionary) -> Array:
 		"write", "set_variable": return ["value"]
 		"branch": return ["condition"]
 		"add", "less", "equal": return ["a", "b"]
-		"call": return ["message"] if node.get("config", {}).get("action") == "notify" else []
+		"call":
+			var action_name: Variant = node.get("config", {}).get("action")
+			var actions := _editor_actions()
+			if actions.has(action_name):
+				var action_inputs: Variant = actions[action_name].get("inputs", {})
+				if action_inputs is Dictionary:
+					return action_inputs.keys()
+			return []
 		"emit":
 			var signature: Variant = document.events.get(node.get("config", {}).get("event"), {})
 			return signature.keys() if signature is Dictionary else []
@@ -582,7 +640,7 @@ func _input_names(node: Dictionary) -> Array:
 func _editor_actions() -> Dictionary:
 	# Keep port resolution aligned with the compiler context used by validation.
 	var registry := Registry.new()
-	registry.register_action(&"notify", {"message": TYPE_STRING}, func(_a: Dictionary, _b: Dictionary) -> bool: return true)
+	Registry.register_builtin_editor_actions(registry)
 	return registry.snapshot()
 
 func _editor_events() -> Dictionary:
@@ -605,9 +663,14 @@ func _display_inputs(node: Dictionary, resolved_types: Dictionary) -> Array:
 		if not names.has(key): names.append(key)
 	return names
 
-func _port_tooltip(type: int) -> String:
-	if type in Types.SUPPORTED: return "类型：" + Types.type_name(type)
-	return UNRESOLVED_TYPE_TEXT
+func _port_tooltip(type: int, has_default: bool = false, default_value: Variant = null, extra_hint: String = "") -> String:
+	if type not in Types.SUPPORTED: return UNRESOLVED_TYPE_TEXT
+	var text := "类型：" + Types.type_name(type)
+	if has_default:
+		text += "（可选，默认：%s）" % Values.value_text(default_value)
+	if not extra_hint.is_empty():
+		text += "\n" + extra_hint
+	return text
 
 func _rebuild() -> void:
 	_rebuild_generation += 1
@@ -650,6 +713,7 @@ func _rebuild() -> void:
 		if pure:
 			output_types["value"] = compiler.resolve_output_type(source, fields, variables)
 		var resolved_inputs := compiler.resolve_input_types(source, fields, variables, actions, events)
+		var resolved_defaults := compiler.resolve_input_defaults(source, actions)
 		var inputs: Array = []
 		var outputs: Array = []
 		var rows: Array = []
@@ -671,7 +735,10 @@ func _rebuild() -> void:
 		for i in range(rows.size()):
 			var row: Dictionary = rows[i]
 			var label := Label.new()
-			label.text = "%s     %s" % [PORT_LABELS.get(row.left, row.left), PORT_LABELS.get(row.right, row.right)]
+			var left_label: String = PORT_LABELS.get(row.left, row.left)
+			if row.data and not row.left.is_empty() and resolved_defaults.has(row.left):
+				left_label += " (可选)"
+			label.text = "%s     %s" % [left_label, PORT_LABELS.get(row.right, row.right)]
 			label.custom_minimum_size.x = 140
 			label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			label.add_theme_font_size_override("font_size", 12)
@@ -710,8 +777,13 @@ func _rebuild() -> void:
 				node.set_slot_custom_icon_left(i, left_icon)
 			if not row.right.is_empty():
 				node.set_slot_custom_icon_right(i, right_icon)
+		var action_id := String(config.get("action", "")) if source.type == "call" else ""
+		var port_hints: Dictionary = ACTION_PORT_HINTS.get(action_id, {})
 		for key in input_keys:
-			canvas.set_port_tooltip(node.name, inputs.find(key), false, _port_tooltip(input_types.get(key, TYPE_NIL)))
+			var has_default := resolved_defaults.has(key)
+			var default_val: Variant = resolved_defaults.get(key) if has_default else null
+			var hint_text := String(port_hints.get(key, ""))
+			canvas.set_port_tooltip(node.name, inputs.find(key), false, _port_tooltip(input_types.get(key, TYPE_NIL), has_default, default_val, hint_text))
 		if pure:
 			canvas.set_port_tooltip(node.name, 0, true, _port_tooltip(output_types.get("value", TYPE_NIL)))
 		canvas.add_child(node)
@@ -990,7 +1062,7 @@ func _value_placeholder(value_type: int) -> String:
 		TYPE_VECTOR3: return "x, y, z（如 0, 0, 0）"
 	return "常量值"
 
-func _format_key_hint(node_type: String) -> String:
+func _format_key_hint(node_type: String, config: Dictionary = {}) -> String:
 	match node_type:
 		"entry":
 			var hint := "保留入口：enter / exit / physics / frame"
@@ -1026,8 +1098,40 @@ func _format_key_hint(node_type: String) -> String:
 		"argument":
 			return "需与可达入口事件的参数签名一致（如 delta / reason）"
 		"call":
-			return "填写宿主注册的业务能力 ID（如 notify）"
+			var actions := _editor_actions()
+			var action_key := String(config.get("action", ""))
+			var builtin_names := PackedStringArray()
+			for id in actions.keys():
+				builtin_names.append(String(id))
+			var lines := PackedStringArray()
+			lines.append("内置能力：%s（亦可填写自定义宿主能力 ID）" % ", ".join(builtin_names))
+			if actions.has(action_key):
+				var action_def: Dictionary = actions[action_key]
+				var action_inputs: Dictionary = action_def.get("inputs", {})
+				var action_defaults: Dictionary = action_def.get("defaults", {})
+				var required_parts := PackedStringArray()
+				var optional_parts := PackedStringArray()
+				for port_name in action_inputs:
+					var port_label := "%s (%s)" % [String(PORT_LABELS.get(port_name, port_name)), Types.type_name(int(action_inputs[port_name]))]
+					if action_defaults.has(port_name):
+						optional_parts.append("%s = %s" % [port_label, Values.value_text(action_defaults[port_name])])
+					else:
+						required_parts.append(port_label)
+				if not required_parts.is_empty():
+					lines.append("必填入参：" + "、".join(required_parts))
+				if not optional_parts.is_empty():
+					lines.append("可选入参（不连线采用默认值）：" + "、".join(optional_parts))
+				if action_key == "play_animation":
+					lines.append("提示：覆盖融合时长/覆盖融合曲线不连线（或 < 0）时，自动使用集中式动画融合配置表。")
+			return "\n".join(lines)
 	return ""
+
+func _on_action_preset_selected(index: int) -> void:
+	if _syncing_form or selected_id.is_empty() or not is_instance_valid(_action_preset): return
+	var preset_id := String(_action_preset.get_item_metadata(index))
+	if preset_id.is_empty(): return
+	_key.text = preset_id
+	_apply_config()
 
 func _on_type_selected(index: int) -> void:
 	if _syncing_form or selected_id.is_empty(): return
@@ -1082,6 +1186,18 @@ func _select(id: String, open_drawer: bool = true) -> void:
 
 	if is_instance_valid(_key_section):
 		_key_section.visible = _key.editable
+		if is_instance_valid(_action_preset):
+			_action_preset.visible = (node_type == "call")
+			if node_type == "call":
+				var current_action := String(config.get("action", ""))
+				var preset_index := 0
+				for i in range(1, _action_preset.item_count):
+					if String(_action_preset.get_item_metadata(i)) == current_action:
+						preset_index = i
+						break
+				_syncing_form = true
+				_action_preset.select(preset_index)
+				_syncing_form = false
 		match node_type:
 			"entry":
 				_key_label.text = "触发事件"
@@ -1103,8 +1219,8 @@ func _select(id: String, open_drawer: bool = true) -> void:
 				_key.placeholder_text = "入口事件的参数名"
 			"call":
 				_key_label.text = "业务能力标识"
-				_key.placeholder_text = "已注册的业务能力 ID（如 notify）"
-		_key_hint.text = _format_key_hint(node_type)
+				_key.placeholder_text = "已注册的业务能力 ID（如 notify / play_animation）"
+		_key_hint.text = _format_key_hint(node_type, config)
 		_key_hint.visible = not _key_hint.text.is_empty()
 
 	if is_instance_valid(_type_section):
@@ -1260,7 +1376,7 @@ func _delete_nodes(names: Array[StringName]) -> void:
 
 func validate_graph() -> PackedStringArray:
 	var registry := Registry.new()
-	registry.register_action(&"notify", {"message": TYPE_STRING}, func(_a: Dictionary, _b: Dictionary) -> bool: return true)
+	Registry.register_builtin_editor_actions(registry)
 	var compiler := Compiler.new()
 	compiler.compile(document, schema.fields if schema != null else {}, registry.snapshot())
 	var ok := compiler.errors.is_empty()

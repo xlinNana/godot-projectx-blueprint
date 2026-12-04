@@ -112,7 +112,11 @@ func execute(event: String, payload: Dictionary = {}) -> Dictionary:
 				if not handler.is_valid():
 					last_error = "Business handler was released: " + String(op.config.action)
 				else:
-					var result: Variant = handler.call(args.duplicate(true), identity.duplicate(true))
+					var raw_defaults: Variant = op.get("defaults", {})
+					var call_args: Dictionary = raw_defaults.duplicate(true) if raw_defaults is Dictionary else {}
+					for input_port in args:
+						call_args[input_port] = args[input_port]
+					var result: Variant = handler.call(call_args.duplicate(true), identity.duplicate(true))
 					if not result is bool: last_error = "Business handler must return bool: " + String(op.config.action)
 					else: port = "success" if result else "failure"
 		var next_index: int = op.next.get(port, -1)
