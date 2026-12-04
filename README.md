@@ -1,3 +1,19 @@
+> [!IMPORTANT]
+> **本仓库已合并迁移至统一主插件仓库：[xlinNana/godot-ability-editor](https://github.com/xlinNana/godot-ability-editor)（目录：ddons/ability_editor）。**
+>
+> 原 projectx_fsm 与 projectx_blueprint 已合并为单个插件 **AbilityEditor**（保留全部原始 .uid 和公开 class_name，并内置统一日志、跨设备诊断报告与「旧工程一键迁移工具」）。本仓库仅作历史归档保留，不再更新。
+>
+> ### 快速升级步骤
+> 1. 先备份/提交当前工程，移除旧插件：
+>    ``bash
+>    git submodule deinit -f game/addons/projectx_fsm game/addons/projectx_blueprint
+>    git rm -f game/addons/projectx_fsm game/addons/projectx_blueprint
+>    git submodule add -b main https://github.com/xlinNana/godot-ability-editor.git game/addons/ability_editor
+>    ``
+> 2. 打开 Godot，在「项目设置 → 插件」仅启用 **AbilityEditor**。
+> 3. 点击菜单 **「项目 → 工具 → AbilityEditor：迁移旧版工程路径」** 预览并执行路径刷新即可。
+
+---
 # ProjectX 对象与动作蓝图运行时
 
 对象可通过 `PXEntityPrefab` 封装为原生 `.tscn` 预制体。根节点集中绑定模型、动画、FSM、对象蓝图和黑板，内部默认使用场景内嵌的 `PXEntityProfile` 与 `PXVisualProfile`。基础入口为 `res://Assets/Prefabs/Entity.tscn`；预制体 Inspector 提供 FSM / 蓝图编辑入口，无需先创建两份外部配置文件。
